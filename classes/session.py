@@ -10,7 +10,7 @@ from fake_useragent import UserAgent
 from requests_ratelimiter import LimiterAdapter
 
 # local imports
-from getmyancestors.classes.translation import translations
+from classes.translation import translations
 
 DEFAULT_CLIENT_ID = "a02j000000KTRjpAAH"
 DEFAULT_REDIRECT_URI = "https://misbach.github.io/fs-auth/index_raw.html"

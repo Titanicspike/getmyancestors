@@ -17,10 +17,10 @@ from tkinter import (
 )
 from tkinter.ttk import Frame, Label, Entry, Button, Checkbutton, Treeview, Notebook
 
-from getmyancestors.classes.tree import Indi, Fam, Tree
-from getmyancestors.classes.gedcom import Gedcom
-from getmyancestors.classes.session import Session
-from getmyancestors.classes.translation import translations
+from classes.tree import Indi, Fam, Tree
+from classes.gedcom import Gedcom
+from classes.session import Session
+from classes.translation import translations
 
 tmp_dir = os.path.join(tempfile.gettempdir(), "fstogedcom")
 cache = Cache(tmp_dir)
@@ -184,7 +184,8 @@ class Merge(Frame):
                     tree.indi[fid].tree = tree
                     tree.indi[fid].fid = ged.indi[num].fid
                 tree.indi[fid].fams_fid |= ged.indi[num].fams_fid
-                tree.indi[fid].famc_fid |= ged.indi[num].famc_fid
+                for famc, pedi in ged.indi[num].famc_fid.items():
+                    tree.indi[fid].add_famc(famc, pedi)
                 tree.indi[fid].name = ged.indi[num].name
                 tree.indi[fid].birthnames = ged.indi[num].birthnames
                 tree.indi[fid].nicknames = ged.indi[num].nicknames

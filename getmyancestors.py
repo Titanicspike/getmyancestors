@@ -11,8 +11,8 @@ import asyncio
 import argparse
 
 # local imports
-from getmyancestors.classes.tree import Tree
-from getmyancestors.classes.session import Session
+from classes.tree import Tree
+from classes.session import Session
 
 
 
@@ -58,6 +58,15 @@ def main():
         action="store_true",
         default=False,
         help="Add spouses and couples information [False]",
+    )
+    parser.add_argument(
+        "-s",
+        "--spouse-degrees",
+        metavar="<INT>",
+        type=int,
+        default=0,
+        help="Number of degrees (parent/child hops) to download out from spouses "
+        "of relatives (implies -m) [0]",
     )
     parser.add_argument(
         "-r",
@@ -226,6 +235,8 @@ def main():
 
         # download descendants
         todo = set(tree.indi.keys())
+        # keep track of blood relatives to tell them apart from spouses later
+        lineal = set(todo)
         done = set()
         for i in range(args.descend):
             if not todo:
@@ -236,12 +247,29 @@ def main():
                 file=sys.stderr,
             )
             todo = tree.add_children(todo) - done
+            lineal |= todo
 
         # download spouses
-        if args.marriage:
+        if args.marriage or args.spouse_degrees:
             print(_("Downloading spouses and marriage information..."), file=sys.stderr)
             todo = set(tree.indi.keys())
             tree.add_spouses(todo)
+
+        # download relatives of spouses, one degree (parent/child hop) at a time
+        if args.spouse_degrees:
+            todo = set(tree.indi.keys()) - lineal
+            done = set(tree.indi.keys())
+            for i in range(args.spouse_degrees):
+                if not todo:
+                    break
+                print(
+                    _("Downloading %s. of degrees of spouses' relatives...") % (i + 1),
+                    file=sys.stderr,
+                )
+                todo = (tree.add_parents(todo) | tree.add_children(todo)) - done
+                done |= todo
+            # add marriage information for the newly added individuals
+            tree.add_spouses(done - lineal)
 
         # download ordinances, notes and contributors
         async def download_stuff(loop):

@@ -10,7 +10,7 @@ from tkinter import (
 )
 
 # local imports
-from getmyancestors.classes.gui import (
+from classes.gui import (
     FStoGEDCOM,
 )
 

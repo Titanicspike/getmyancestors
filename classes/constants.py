@@ -1,5 +1,7 @@
 # getmyancestors constants
 
+VERSION = "1.1.2"
+
 # Subject to change: see https://www.familysearch.org/developers/docs/api/tree/Persons_resource
 MAX_PERSONS = 200
 
@@ -35,6 +37,18 @@ FACT_EVEN = {
     "http://gedcomx.org/Ethnicity": "Race",
     "http://familysearch.org/v1/TribeName": "Tribe Name",
 }
+
+PEDI_TYPES = {
+    "http://gedcomx.org/BiologicalParent": "birth",
+    "http://gedcomx.org/AdoptiveParent": "adopted",
+    "http://gedcomx.org/FosterParent": "foster",
+    "http://gedcomx.org/GuardianParent": "guardian",
+    "http://gedcomx.org/StepParent": "step",
+}
+
+# GEDCOM allows a single PEDI per family link: when the two parents have
+# different relationship types, the first match in this list wins
+PEDI_PRIORITY = ["adopted", "foster", "guardian", "step", "birth"]
 
 ORDINANCES_STATUS = {
     "Ready": "QUALIFIED",

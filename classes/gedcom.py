@@ -1,5 +1,5 @@
 # mergemyancestors classes
-from getmyancestors.classes.tree import (
+from classes.tree import (
     Indi,
     Fact,
     Fam,
@@ -9,7 +9,7 @@ from getmyancestors.classes.tree import (
     Ordinance,
     Source,
 )
-from getmyancestors.classes.constants import FACT_TYPES, ORDINANCES
+from classes.constants import FACT_TYPES, ORDINANCES
 
 
 class Gedcom:
@@ -89,6 +89,7 @@ class Gedcom:
 
     def __get_indi(self):
         """Parse an individual"""
+        famc = None
         while self.f and self.__get_line() and self.level > 0:
             if self.tag == "NAME":
                 self.__get_name()
@@ -109,7 +110,10 @@ class Gedcom:
             elif self.tag == "FAMS":
                 self.indi[self.num].fams_num.add(int(self.data[2 : len(self.data) - 1]))
             elif self.tag == "FAMC":
-                self.indi[self.num].famc_num.add(int(self.data[2 : len(self.data) - 1]))
+                famc = int(self.data[2 : len(self.data) - 1])
+                self.indi[self.num].famc_num[famc] = None
+            elif self.tag == "PEDI" and famc is not None:
+                self.indi[self.num].famc_num[famc] = self.data
             elif self.tag == "_FSFTID":
                 self.indi[self.num].fid = self.data
             elif self.tag == "NOTE":
@@ -315,10 +319,10 @@ class Gedcom:
             for chil in self.fam[num].chil_num:
                 self.fam[num].chil_fid.add(self.indi[chil].fid)
         for num in self.indi:
-            for famc in self.indi[num].famc_num:
-                self.indi[num].famc_fid.add(
+            for famc, pedi in self.indi[num].famc_num.items():
+                self.indi[num].famc_fid[
                     (self.fam[famc].husb_fid, self.fam[famc].wife_fid)
-                )
+                ] = pedi
             for fams in self.indi[num].fams_num:
                 self.indi[num].fams_fid.add(
                     (self.fam[fams].husb_fid, self.fam[fams].wife_fid)

@@ -8,12 +8,14 @@ from urllib.parse import unquote
 import babelfish
 
 # local imports
-import getmyancestors
-from getmyancestors.classes.constants import (
+from classes.constants import (
     MAX_PERSONS,
     FACT_EVEN,
     FACT_TAGS,
     ORDINANCES_STATUS,
+    PEDI_PRIORITY,
+    PEDI_TYPES,
+    VERSION,
 )
 
 
@@ -294,14 +296,15 @@ class Indi:
             self.num = Indi.counter
         self.fid = fid
         self.tree = tree
-        self.famc_fid = set()
+        self.famc_fid = dict()
         self.fams_fid = set()
-        self.famc_num = set()
+        self.famc_num = dict()
         self.fams_num = set()
         self.name = None
         self.gender = None
         self.living = None
         self.parents = set()
+        self.parents_pedi = dict()
         self.spouses = set()
         self.children = set()
         self.baptism = self.confirmation = self.initiatory = None
@@ -388,9 +391,10 @@ class Indi:
         """add family fid (for spouse or parent)"""
         self.fams_fid.add(fams)
 
-    def add_famc(self, famc):
+    def add_famc(self, famc, pedi=None):
         """add family fid (for child)"""
-        self.famc_fid.add(famc)
+        if famc not in self.famc_fid or pedi:
+            self.famc_fid[famc] = pedi
 
     def get_notes(self):
         """retrieve individual notes"""
@@ -489,8 +493,10 @@ class Indi:
             self.sealing_child.print(file)
         for num in self.fams_num:
             file.write("1 FAMS @F%s@\n" % num)
-        for num in self.famc_num:
+        for num, pedi in self.famc_num.items():
             file.write("1 FAMC @F%s@\n" % num)
+            if pedi:
+                file.write("2 PEDI %s\n" % pedi)
         file.write("1 _FSFTID %s\n" % self.fid)
         for o in self.notes:
             o.link(file)
@@ -688,6 +694,18 @@ class Tree:
                         child = rel["child"]["resourceId"] if "child" in rel else None
                         if child in self.indi:
                             self.indi[child].parents.add((father, mother))
+                            pedis = set(
+                                PEDI_TYPES[fact["type"]]
+                                for key in ("parent1Facts", "parent2Facts")
+                                for fact in rel.get(key, [])
+                                if fact.get("type") in PEDI_TYPES
+                            )
+                            for pedi in PEDI_PRIORITY:
+                                if pedi in pedis:
+                                    self.indi[child].parents_pedi[
+                                        (father, mother)
+                                    ] = pedi
+                                    break
                         if father in self.indi:
                             self.indi[father].children.add((father, mother, child))
                         if mother in self.indi:
@@ -727,7 +745,8 @@ class Tree:
         if mother in self.indi:
             self.indi[mother].add_fams((father, mother))
         if child in self.indi and (father in self.indi or mother in self.indi):
-            self.indi[child].add_famc((father, mother))
+            pedi = self.indi[child].parents_pedi.get((father, mother))
+            self.indi[child].add_famc((father, mother), pedi)
             self.add_fam(father, mother)
             self.fam[(father, mother)].add_child(child)
 
@@ -833,8 +852,9 @@ class Tree:
                 self.indi[chil].num for chil in self.fam[(husb, wife)].chil_fid
             )
         for fid in self.indi:
-            self.indi[fid].famc_num = set(
-                self.fam[(husb, wife)].num for husb, wife in self.indi[fid].famc_fid
+            self.indi[fid].famc_num = dict(
+                (self.fam[(husb, wife)].num, pedi)
+                for (husb, wife), pedi in self.indi[fid].famc_fid.items()
             )
             self.indi[fid].fams_num = set(
                 self.fam[(husb, wife)].num for husb, wife in self.indi[fid].fams_fid
@@ -848,7 +868,7 @@ class Tree:
         file.write("2 VERS 5.5.1\n")
         file.write("2 FORM LINEAGE-LINKED\n")
         file.write("1 SOUR getmyancestors\n")
-        file.write("2 VERS %s\n" % getmyancestors.__version__)
+        file.write("2 VERS %s\n" % VERSION)
         file.write("2 NAME getmyancestors\n")
         file.write("1 DATE %s\n" % time.strftime("%d %b %Y"))
         file.write("2 TIME %s\n" % time.strftime("%H:%M:%S"))
