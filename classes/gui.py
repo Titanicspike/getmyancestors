@@ -17,6 +17,7 @@ from tkinter import (
 )
 from tkinter.ttk import Frame, Label, Entry, Button, Checkbutton, Treeview, Notebook
 
+from classes import credentials
 from classes.tree import Indi, Fam, Tree
 from classes.gedcom import Gedcom
 from classes.session import Session
@@ -246,10 +247,12 @@ class SignIn(Frame):
 
     def __init__(self, master, **kwargs):
         super().__init__(master, **kwargs)
+        # older versions kept the password in plaintext in the disk cache
+        cache.delete("password")
         self.username = StringVar()
-        self.username.set(cache.get("username") or "")
+        self.username.set(credentials.get_username() or cache.get("username") or "")
         self.password = StringVar()
-        self.password.set(cache.get("password") or "")
+        self.password.set(credentials.get_password(self.username.get()) or "")
         label_username = Label(self, text=_("Username:"))
         entry_username = EntryWithMenu(self, textvariable=self.username, width=30)
         label_password = Label(self, text=_("Password:"))
@@ -502,12 +505,15 @@ class Download(Frame):
         cache.delete("username")
         cache.add("username", username)
 
-        cache.delete("password")
-        # cache password  only when checked
-
+        # keep the password in the system credential store only when checked
         save_pass = self.sign_in.save_password.get()
-        if save_pass == 1:
-            cache.add("password", password)
+        try:
+            if save_pass == 1:
+                credentials.save_password(username, password)
+            else:
+                credentials.delete_password(username)
+        except Exception as exc:
+            self.fs.write_log("Unable to update stored password: %r" % exc)
 
         cache.delete("save_password")
         cache.add("save_password", save_pass)

@@ -1,4 +1,5 @@
 # global imports
+import getpass
 import sys
 import time
 from urllib.parse import urlparse, parse_qs
@@ -10,6 +11,7 @@ from fake_useragent import UserAgent
 from requests_ratelimiter import LimiterAdapter
 
 # local imports
+from classes import credentials
 from classes.translation import translations
 
 DEFAULT_CLIENT_ID = "a02j000000KTRjpAAH"
@@ -19,25 +21,34 @@ DEFAULT_REDIRECT_URI = "https://misbach.github.io/fs-auth/index_raw.html"
 class Session(requests.Session):
     """Create a FamilySearch session
     :param username and password: valid FamilySearch credentials
+        (password may be None: it is then only asked for interactively
+        if the cached access token cannot be used)
     :param verbose: True to active verbose mode
     :param logfile: a file object or similar
     :param timeout: time before retry a request
+    :param use_token_cache: reuse/store the access token in the OS credential
+        store so that the password login can be skipped between runs
     """
 
     def __init__(
         self,
         username,
-        password,
+        password=None,
         client_id=None,
         redirect_uri=None,
         verbose=False,
         logfile=False,
         timeout=60,
         rate_limit=None,
+        use_token_cache=True,
     ):
         super().__init__()
         self.username = username
         self.password = password
+        self.use_token_cache = use_token_cache
+        self.access_token = None
+        self._cache_tried = False
+        self._cache_used = False
         self.client_id = client_id or DEFAULT_CLIENT_ID
         self.redirect_uri = redirect_uri or DEFAULT_REDIRECT_URI
         self.verbose = verbose
@@ -67,10 +78,63 @@ class Session(requests.Session):
         if self.logfile:
             self.logfile.write(log)
 
+    def _clear_auth(self):
+        """forget the current access token and cookies"""
+        self.headers.pop("Authorization", None)
+        self.cookies.clear()
+        self.access_token = None
+
+    def _login_from_cache(self):
+        """try to reuse the access token cached by a previous run
+        return True if FamilySearch still accepts it
+        """
+        data = credentials.load_token(self.username)
+        if not data:
+            return False
+        self.write_log("Trying cached access token")
+        self.access_token = data["access_token"]
+        self.headers.update({"Authorization": f"Bearer {self.access_token}"})
+        for name, value in data.get("cookies", {}).items():
+            self.cookies.set(name, value)
+        headers = {"Accept": "application/x-gedcomx-v1+json"}
+        headers.update(self.headers)
+        try:
+            r = self.get(
+                "https://api.familysearch.org/platform/users/current",
+                headers=headers,
+                timeout=self.timeout,
+            )
+            r.raise_for_status()
+            user = r.json()["users"][0]
+        except (requests.exceptions.RequestException, ValueError, KeyError, IndexError):
+            self.write_log("Cached access token rejected")
+            self._clear_auth()
+            credentials.delete_token(self.username)
+            return False
+        self.fid = user["personId"]
+        self.lang = user["preferredLanguage"]
+        self.display_name = user["displayName"]
+        self._cache_used = True
+        self.write_log("Logged in with cached access token")
+        return True
+
     def login(self):
         """retrieve FamilySearch session ID
         (https://familysearch.org/developers/docs/guides/oauth2)
         """
+        if self.use_token_cache and not self._cache_tried:
+            self._cache_tried = True
+            if self._login_from_cache():
+                return
+        if self._cache_used:
+            # the cached token has just been rejected: drop it and log in for real
+            self._cache_used = False
+            self._clear_auth()
+            credentials.delete_token(self.username)
+        if self.password is None:
+            self.password = getpass.getpass(
+                "Enter FamilySearch password for %s: " % self.username
+            )
         while True:
             try:
                 url = "https://www.familysearch.org/auth/familysearch/login"
@@ -132,8 +196,8 @@ class Session(requests.Session):
                 if "access_token" not in data:
                     self.write_log(res.text)
                     continue
-                access_token = data["access_token"]
-                self.headers.update({"Authorization": f"Bearer {access_token}"})
+                self.access_token = data["access_token"]
+                self.headers.update({"Authorization": f"Bearer {self.access_token}"})
 
             except requests.exceptions.ReadTimeout:
                 self.write_log("Read timed out")
@@ -155,6 +219,10 @@ class Session(requests.Session):
                 time.sleep(self.timeout)
                 continue
             if self.logged:
+                if self.use_token_cache:
+                    credentials.save_token(
+                        self.username, self.access_token, self.cookies.get_dict()
+                    )
                 self.set_current()
                 break
 

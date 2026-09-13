@@ -11,6 +11,7 @@ import asyncio
 import argparse
 
 # local imports
+from classes import credentials
 from classes.tree import Tree
 from classes.session import Session
 
@@ -20,13 +21,43 @@ def main():
     parser = argparse.ArgumentParser(
         description="Retrieve GEDCOM data from FamilySearch Tree (4 Jul 2016)",
         add_help=False,
-        usage="getmyancestors -u username -p password [options]",
+        usage="getmyancestors [-u username] [-p password] [options]",
     )
     parser.add_argument(
-        "-u", "--username", metavar="<STR>", type=str, help="FamilySearch username"
+        "-u",
+        "--username",
+        metavar="<STR>",
+        type=str,
+        help="FamilySearch username [FS_USERNAME from the environment or .env]",
     )
     parser.add_argument(
-        "-p", "--password", metavar="<STR>", type=str, help="FamilySearch password"
+        "-p",
+        "--password",
+        metavar="<STR>",
+        type=str,
+        help="FamilySearch password [looked up in the system credential store, "
+        "then prompted for if needed]",
+    )
+    parser.add_argument(
+        "--save-credentials",
+        action="store_true",
+        default=False,
+        help="After a successful login, store the username in .env and the "
+        "password in the system credential store [False]",
+    )
+    parser.add_argument(
+        "--forget-credentials",
+        action="store_true",
+        default=False,
+        help="Delete the stored username, password and cached access token, "
+        "then exit",
+    )
+    parser.add_argument(
+        "--no-token-cache",
+        action="store_true",
+        default=False,
+        help="Do not reuse or store the FamilySearch access token between runs "
+        "[False]",
     )
     parser.add_argument(
         "-i",
@@ -150,14 +181,28 @@ def main():
             if not re.match(r"[A-Z0-9]{4}-[A-Z0-9]{3}", fid):
                 sys.exit("Invalid FamilySearch ID: " + fid)
 
-    args.username = (
-        args.username if args.username else input("Enter FamilySearch username: ")
-    )
-    args.password = (
-        args.password
-        if args.password
-        else getpass.getpass("Enter FamilySearch password: ")
-    )
+    if args.forget_credentials:
+        username = args.username or credentials.get_username()
+        credentials.forget(username)
+        print("Stored FamilySearch credentials removed.", file=sys.stderr)
+        sys.exit(0)
+
+    # username: command line, then environment / .env, then prompt
+    if not args.username:
+        args.username = credentials.get_username()
+    if not args.username:
+        args.username = input("Enter FamilySearch username: ")
+
+    # password: command line, then system credential store; otherwise leave it
+    # to the session, which only prompts if the cached access token is unusable
+    if not args.password:
+        args.password = credentials.get_password(args.username)
+        if args.password:
+            print(
+                "Using stored password for %s" % args.username, file=sys.stderr
+            )
+    if args.save_credentials and not args.password:
+        args.password = getpass.getpass("Enter FamilySearch password: ")
 
     time_count = time.time()
 
@@ -199,9 +244,25 @@ def main():
         args.logfile,
         args.timeout,
         args.rate_limit,
+        use_token_cache=not args.no_token_cache,
     )
     if not fs.logged:
         sys.exit(2)
+
+    if args.save_credentials:
+        credentials.save_username(args.username)
+        try:
+            credentials.save_password(args.username, fs.password)
+        except Exception as exc:
+            print(
+                "Unable to store the password: %s" % repr(exc), file=sys.stderr
+            )
+        else:
+            print(
+                "Username saved to %s; password saved to the system "
+                "credential store." % credentials.ENV_FILE,
+                file=sys.stderr,
+            )
     _ = fs._
     tree = Tree(fs)
 

@@ -1,95 +1,120 @@
 getmyancestors
 ==============
 
-_getmyancestors_ is a set of python3 scripts that download family trees in GEDCOM format from FamilySearch.
+Personal scripts that download family trees from FamilySearch as GEDCOM files.
+Based on https://github.com/Linekio/getmyancestors (GPL, see LICENSE), trimmed
+down to run straight from this folder.
 
-This program is now in production phase, but bugs might still be present. Features will be added on request. It is provided as is.
+Setup
+-----
 
-The project is maintained at https://github.com/Linekio/getmyancestors. Visit here for the latest version and more information.
+Once, from this folder:
 
-Installation
-============
+```
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+```
 
-The scripts require python3 and the modules indicated in the requirements.txt file. To install the modules, run in your terminal from the source folder:
+Then log in once and store the credentials:
 
-`pip install -r requirements.txt`
+```
+python getmyancestors.py --save-credentials -o output/out.ged
+```
 
-How to use
-==========
+The username goes into `.env` (`FS_USERNAME=...`) and the password into Windows
+Credential Manager. The FamilySearch access token is cached there too, so later
+runs skip the password login until the token expires. Neither file is committed.
 
-Run the scripts directly from the source folder.
+To wipe everything that was stored:
 
-With graphical user interface:
+```
+python getmyancestors.py --forget-credentials
+```
+
+Everyday use
+------------
+
+Downloads and logs go in `output/`, which git ignores.
+
+Four generations of ancestors for yourself:
+
+```
+python getmyancestors.py -o output/out.ged
+```
+
+Six generations of ancestors for LF7T-Y4C, with a verbose log:
+
+```
+python getmyancestors.py -a 6 -i LF7T-Y4C -o output/out.ged -l output/out.log -v
+```
+
+One generation of descendants plus spouses and marriage information:
+
+```
+python getmyancestors.py -d 1 -m -i LF7T-Y4C -o output/out.ged
+```
+
+Descendants, then two degrees of relatives out from every spouse:
+
+```
+python getmyancestors.py -d 1 -s 2 -i LF7T-Y4C -o output/out.ged
+```
+
+Ancestors and descendants of several people at once:
+
+```
+python getmyancestors.py -a 6 -d 2 -m -i L4S5-9X4 LHWG-18F -o output/out.ged
+```
+
+Include LDS ordinances (needs an LDS account):
+
+```
+python getmyancestors.py -c -i LF7T-Y4C -o output/out.ged
+```
+
+Merge two GEDCOM files:
+
+```
+python mergemyancestors.py -i output/a.ged output/b.ged -o output/merged.ged
+```
+
+Graphical interface:
 
 ```
 python fstogedcom.py
 ```
 
-Command line examples:
+Options
+-------
 
-Download four generations of ancestors for the main individual in your tree and output gedcom on stdout (will prompt for username and password):
+Run `python getmyancestors.py -h` for the full list. The main ones:
 
-```
-python getmyancestors.py
-```
+| flag | meaning |
+| --- | --- |
+| `-i ID [ID ...]` | starting FamilySearch IDs (default: you) |
+| `-a N` | generations of ancestors (default 4) |
+| `-d N` | generations of descendants (default 0) |
+| `-m` | add spouses and marriages |
+| `-s N` | degrees of relatives to follow out from spouses (implies `-m`) |
+| `-r` | add contributors in notes |
+| `-c` | add LDS ordinances |
+| `-o FILE` | output GEDCOM (default stdout) |
+| `-l FILE` | log file (default stderr) |
+| `-v` | verbose |
+| `--rate-limit N` | max requests per second |
+| `--save-settings` | write a `.settings` file next to the output |
+| `-u`, `-p` | override the stored username / password for one run |
+| `--no-token-cache` | always do a full password login |
 
-Download four generations of ancestors and output gedcom to a file while generating a verbode stderr (will prompt for username and password):
-
-```
-python getmyancestors.py -o out.ged -v
-```
-
-Download four generations of ancestors for individual LF7T-Y4C and generate a verbose log file:
-
-```
-python getmyancestors.py -u username -p password -i LF7T-Y4C -o out.ged -l out.log -v
-```
-
-Download six generations of ancestors for individual LF7T-Y4C and generate a verbose log file:
-
-```
-python getmyancestors.py -a 6 -u username -p password -i LF7T-Y4C -o out.ged -l out.log -v
-```
-
-Download four generations of ancestors for individual LF7T-Y4C including all their children and their children spouses:
+Layout
+------
 
 ```
-python getmyancestors.py -d 1 -m -u username -p password -i LF7T-Y4C -o out.ged
+getmyancestors.py     command line downloader
+fstogedcom.py         GUI (fstogedcom.png is its icon)
+mergemyancestors.py   merge GEDCOM files
+classes/              shared code: session, tree, gedcom, gui, credentials
+output/               GEDCOM files and logs (ignored by git)
+.env                  FS_USERNAME (ignored by git)
 ```
-
-Download six generations of ancestors for individuals L4S5-9X4 and LHWG-18F including all their children, grandchildren and their spouses:
-
-```
-python getmyancestors.py -a 6 -d 2 -m -u username -p password -i L4S5-9X4 LHWG-18F -o out.ged
-```
-
-Download four generations of ancestors for individual LF7T-Y4C including LDS ordinances (need LDS account)
-
-```
-python getmyancestors.py -c -u username -p password -i LF7T-Y4C -o out.ged
-```
-
-Download four generations of ancestors with one generation of descendants, their spouses, and two degrees of the spouses' own relatives (e.g. an uncle's wife's parents and grandparents):
-
-```
-python getmyancestors.py -d 1 -s 2 -u username -p password -i LF7T-Y4C -o out.ged
-```
-
-Merge two Gedcom files
-
-```
-python mergemyancestors.py -i file1.ged file2.ged -o out.ged
-```
-
-
-Support
-=======
-
-Submit questions or suggestions, or feature requests by opening an Issue at https://github.com/Linekio/getmyancestors/issues
-
-Donation
-========
-
-If this project help you, you can give me a tip :)
-
-[![paypal](https://www.paypalobjects.com/en_US/i/btn/btn_donateCC_LG.gif)](https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&hosted_button_id=98X3CY93XTAYJ)
