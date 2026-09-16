@@ -2,9 +2,9 @@
 import os
 import re
 import time
-import asyncio
 import tempfile
-from threading import Thread
+from threading import Thread, current_thread, main_thread
+from queue import Queue, Empty
 from diskcache import Cache
 
 from tkinter import (
@@ -20,12 +20,17 @@ from tkinter.ttk import Frame, Label, Entry, Button, Checkbutton, Treeview, Note
 from classes import credentials
 from classes.tree import Indi, Fam, Tree
 from classes.gedcom import Gedcom
-from classes.session import Session
+from classes.session import Session, LoginError
 from classes.translation import translations
 
 tmp_dir = os.path.join(tempfile.gettempdir(), "fstogedcom")
 cache = Cache(tmp_dir)
 lang = cache.get("lang")
+
+# GEDCOM files and logs go in output/ next to the scripts
+OUTPUT_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output"
+)
 
 
 def _(string):
@@ -276,7 +281,7 @@ class SignIn(Frame):
     def enter(self, evt):
         """enter event"""
         if evt.keysym in {"Return", "KP_Enter"}:
-            self.master.master.command_in_thread(self.master.master.login)()
+            self.master.master.start_login()
 
 
 class StartIndis(Treeview):
@@ -346,9 +351,13 @@ class Options(Frame):
         self.ancestors = IntVar()
         self.ancestors.set(4)
         self.descendants = IntVar()
+        self.spouse_degrees = IntVar()
         self.spouses = IntVar()
         self.ordinances = IntVar()
         self.contributors = IntVar()
+        self.sources = IntVar(value=1)
+        self.memories = IntVar(value=1)
+        self.media = IntVar()
         self.start_indis = StartIndis(self)
         self.fid = StringVar()
         btn = Frame(self)
@@ -358,6 +367,12 @@ class Options(Frame):
         entry_ancestors = EntryWithMenu(self, textvariable=self.ancestors, width=5)
         label_descendants = Label(self, text=_("Number of generations to descend"))
         entry_descendants = EntryWithMenu(self, textvariable=self.descendants, width=5)
+        label_spouse_degrees = Label(
+            self, text=_("Degrees of relatives to follow out from spouses")
+        )
+        entry_spouse_degrees = EntryWithMenu(
+            self, textvariable=self.spouse_degrees, width=5
+        )
         btn_add_indi = Button(
             btn, text=_("Add a FamilySearch ID"), command=self.add_indi
         )
@@ -374,6 +389,20 @@ class Options(Frame):
             text="\t" + _("Add list of contributors in notes"),
             variable=self.contributors,
         )
+        btn_sources = Checkbutton(
+            self, text="\t" + _("Add sources"), variable=self.sources
+        )
+        btn_memories = Checkbutton(
+            self,
+            text="\t" + _("Add memories (photos, documents, audio, stories)"),
+            variable=self.memories,
+            command=self.memories_toggled,
+        )
+        self.btn_media = btn_media = Checkbutton(
+            self,
+            text="\t" + _("Download attached photos, documents and audio files"),
+            variable=self.media,
+        )
         self.start_indis.grid(row=0, column=0, columnspan=3)
         entry_fid.grid(row=0, column=0, sticky="w")
         btn_add_indi.grid(row=0, column=1, sticky="w")
@@ -383,10 +412,23 @@ class Options(Frame):
         entry_descendants.grid(row=3, column=0, sticky="w")
         label_descendants.grid(row=3, column=1, sticky="w")
         btn_spouses.grid(row=4, column=0, columnspan=2, sticky="w")
+        entry_spouse_degrees.grid(row=5, column=0, sticky="w")
+        label_spouse_degrees.grid(row=5, column=1, sticky="w")
         if ordinances:
-            btn_ordinances.grid(row=5, column=0, columnspan=3, sticky="w")
-        btn_contributors.grid(row=6, column=0, columnspan=3, sticky="w")
+            btn_ordinances.grid(row=6, column=0, columnspan=3, sticky="w")
+        btn_contributors.grid(row=7, column=0, columnspan=3, sticky="w")
+        btn_sources.grid(row=8, column=0, columnspan=3, sticky="w")
+        btn_memories.grid(row=9, column=0, columnspan=3, sticky="w")
+        btn_media.grid(row=10, column=0, columnspan=3, sticky="w")
         entry_ancestors.focus_set()
+
+    def memories_toggled(self):
+        """media files come from memories: no memories, nothing to download"""
+        if self.memories.get():
+            self.btn_media.config(state="normal")
+        else:
+            self.media.set(0)
+            self.btn_media.config(state="disabled")
 
     def add_indi(self):
         """add a fid"""
@@ -400,13 +442,21 @@ class Options(Frame):
 
 
 class Download(Frame):
-    """Main widget"""
+    """Main widget
+
+    Network work (login, download) runs in a worker thread. The worker never
+    touches tkinter directly: every widget update goes through ``self.ui``,
+    which queues it for the main thread, and the main thread drains the queue
+    from ``update_gui`` while a worker is running.
+    """
 
     def __init__(self, master, **kwargs):
         super().__init__(master, borderwidth=20, **kwargs)
         self.fs = None
         self.tree = None
         self.logfile = None
+        self.ui_queue = Queue()
+        self.update_needed = False
 
         # User information
         self.info_tree = False
@@ -438,12 +488,8 @@ class Download(Frame):
             self, text=_("Sign In to FamilySearch"), font=("a", 12, "bold")
         )
         buttons = Frame(self)
-        self.btn_quit = Button(
-            buttons, text=_("Quit"), command=Thread(target=self.quit).start
-        )
-        self.btn_valid = Button(
-            buttons, text=_("Sign In"), command=self.command_in_thread(self.login)
-        )
+        self.btn_quit = Button(buttons, text=_("Quit"), command=self.quit)
+        self.btn_valid = Button(buttons, text=_("Sign In"), command=self.start_login)
         self.title.pack()
         self.sign_in.pack()
         self.form.pack()
@@ -452,181 +498,62 @@ class Download(Frame):
         info.pack()
         buttons.pack(side="bottom")
         self.pack()
-        self.update_needed = False
 
-    def info(self, text):
-        """dislay informations"""
-        self.info_label.config(text=text)
+    # ------------------------------------------------------------------ #
+    # thread plumbing
+    # ------------------------------------------------------------------ #
 
-    def save(self):
-        """save the GEDCOM file"""
-        filename = filedialog.asksaveasfilename(
-            title=_("Save as"),
-            defaultextension=".ged",
-            filetypes=(("GEDCOM", ".ged"), (_("All files"), "*.*")),
-        )
-        if not filename:
-            return
-        with open(filename, "w", encoding="utf-8") as file:
-            self.tree.print(file)
-
-    def login(self):
-        """log in FamilySearch"""
-        global _
-        username = self.sign_in.username.get()
-        password = self.sign_in.password.get()
-        if not (username and password):
-            messagebox.showinfo(
-                message=_("Please enter your FamilySearch username and password.")
-            )
-            return
-        self.btn_valid.config(state="disabled")
-        self.info(_("Login to FamilySearch..."))
-        self.logfile = open("download.log", "w", encoding="utf-8")
-        self.fs = Session(
-            self.sign_in.username.get(),
-            self.sign_in.password.get(),
-            verbose=True,
-            logfile=self.logfile,
-            timeout=1,
-        )
-        if not self.fs.logged:
-            messagebox.showinfo(
-                _("Error"), message=_("The username or password was incorrect")
-            )
-            self.btn_valid.config(state="normal")
-            self.info("")
-            return
-        self.tree = Tree(self.fs)
-        _ = self.fs._
-        self.title.config(text=_("Options"))
-        cache.delete("lang")
-        cache.add("lang", self.fs.lang)
-        cache.delete("username")
-        cache.add("username", username)
-
-        # keep the password in the system credential store only when checked
-        save_pass = self.sign_in.save_password.get()
-        try:
-            if save_pass == 1:
-                credentials.save_password(username, password)
-            else:
-                credentials.delete_password(username)
-        except Exception as exc:
-            self.fs.write_log("Unable to update stored password: %r" % exc)
-
-        cache.delete("save_password")
-        cache.add("save_password", save_pass)
-
-        url = "/service/tree/tree-data/reservations/person/%s/ordinances" % self.fs.fid
-        lds_account = self.fs.get_url(url, {}, no_api=True).get("status") == "OK"
-        self.options = Options(self.form, lds_account)
-        self.info("")
-        self.sign_in.destroy()
-        self.options.pack()
-        self.master.change_lang()
-        self.btn_valid.config(
-            command=self.command_in_thread(self.download),
-            state="normal",
-            text=_("Download"),
-        )
-        self.options.start_indis.add_indi(self.fs.fid)
-        self.update_needed = False
-
-    def quit(self):
-        """prevent exception during download"""
-        self.update_needed = False
-        if self.logfile:
-            self.logfile.close()
-        super().quit()
-        os._exit(1)
-
-    def download(self):
-        """download family tree"""
-        todo = [
-            self.options.start_indis.indis[key]
-            for key in sorted(self.options.start_indis.indis)
-        ]
-        for fid in todo:
-            if not re.match(r"[A-Z0-9]{4}-[A-Z0-9]{3}", fid):
-                messagebox.showinfo(
-                    _("Error"), message=_("Invalid FamilySearch ID: ") + fid
-                )
-                return
-        self.start_time = time.time()
-        self.options.destroy()
-        self.form.destroy()
-        self.title.config(text="FamilySearch to GEDCOM")
-        self.btn_valid.config(state="disabled")
-        self.info(_("Downloading starting individuals..."))
-        self.info_tree = True
-        self.tree.add_indis(todo)
-        todo = set(todo)
-        done = set()
-        for i in range(self.options.ancestors.get()):
-            if not todo:
-                break
-            done |= todo
-            self.info(_("Downloading %s. of generations of ancestors...") % (i + 1))
-            todo = self.tree.add_parents(todo) - done
-
-        todo = set(self.tree.indi.keys())
-        done = set()
-        for i in range(self.options.descendants.get()):
-            if not todo:
-                break
-            done |= todo
-            self.info(_("Downloading %s. of generations of descendants...") % (i + 1))
-            todo = self.tree.add_children(todo) - done
-
-        if self.options.spouses.get():
-            self.info(_("Downloading spouses and marriage information..."))
-            todo = set(self.tree.indi.keys())
-            self.tree.add_spouses(todo)
-        ordi = self.options.ordinances.get()
-        cont = self.options.contributors.get()
-
-        async def download_stuff(loop):
-            futures = set()
-            for fid, indi in self.tree.indi.items():
-                futures.add(loop.run_in_executor(None, indi.get_notes))
-                if ordi:
-                    futures.add(
-                        loop.run_in_executor(None, self.tree.add_ordinances, fid)
-                    )
-                if cont:
-                    futures.add(loop.run_in_executor(None, indi.get_contributors))
-            for fam in self.tree.fam.values():
-                futures.add(loop.run_in_executor(None, fam.get_notes))
-                if cont:
-                    futures.add(loop.run_in_executor(None, fam.get_contributors))
-            for future in futures:
-                await future
-
-        loop = asyncio.get_event_loop()
-        self.info(
-            _("Downloading notes")
-            + ((("," if cont else _(" and")) + _(" ordinances")) if ordi else "")
-            + (_(" and contributors") if cont else "")
-            + "..."
-        )
-        loop.run_until_complete(download_stuff(loop))
-
-        self.tree.reset_num()
-        self.btn_valid.config(command=self.save, state="normal", text=_("Save"))
-        self.info(text=_("Success ! Click below to save your GEDCOM file"))
-        self.update_info_tree()
-        self.update_needed = False
+    def ui(self, func, *args, **kwargs):
+        """run a widget update on the main thread"""
+        if current_thread() is main_thread():
+            func(*args, **kwargs)
+        else:
+            self.ui_queue.put((func, args, kwargs))
 
     def command_in_thread(self, func):
-        """command to update widget in a new Thread"""
+        """return a button command running func in a worker thread; errors are
+        shown to the user instead of silently killing the thread
+        """
+
+        def worker():
+            try:
+                func()
+            except Exception as exc:  # pylint: disable=broad-except
+                if self.fs:
+                    self.fs.write_log("ERROR: %r" % exc)
+                self.ui(
+                    messagebox.showinfo,
+                    _("Error"),
+                    message="%s: %s" % (type(exc).__name__, exc),
+                )
+                self.ui(self.btn_valid.config, state="normal")
+                self.info("")
+            finally:
+                self.update_needed = False
 
         def res():
-            self.update_needed = True
-            Thread(target=self.update_gui).start()
-            Thread(target=func).start()
+            if not self.update_needed:
+                self.update_needed = True
+                self.after(100, self.update_gui)
+            Thread(target=worker, daemon=True).start()
 
         return res
+
+    def update_gui(self):
+        """main-thread tick: apply queued widget updates and refresh counters"""
+        while True:
+            try:
+                func, args, kwargs = self.ui_queue.get_nowait()
+            except Empty:
+                break
+            func(*args, **kwargs)
+        self.update_info_tree()
+        if self.update_needed or not self.ui_queue.empty():
+            self.after(100, self.update_gui)
+
+    def info(self, text):
+        """display informations (safe from any thread)"""
+        self.ui(self.info_label.config, text=text)
 
     def update_info_tree(self):
         """update informations"""
@@ -642,12 +569,256 @@ class Download(Frame):
                 text=_("Elapsed time: %s:%s") % (minutes, str(seconds).zfill(2))
             )
 
-    def update_gui(self):
-        """update widget"""
-        while self.update_needed:
-            self.update_info_tree()
-            self.master.update()
-            time.sleep(0.1)
+    def quit(self):
+        """prevent exception during download"""
+        self.update_needed = False
+        if self.logfile:
+            self.logfile.close()
+        super().quit()
+        os._exit(1)
+
+    # ------------------------------------------------------------------ #
+    # login
+    # ------------------------------------------------------------------ #
+
+    def start_login(self):
+        """read the sign-in form and log in in a worker thread (main thread)"""
+        username = self.sign_in.username.get().strip()
+        password = self.sign_in.password.get()
+        save_pass = self.sign_in.save_password.get()
+        # an empty password is fine if a cached access token is available
+        if not username or not (password or credentials.load_token(username)):
+            messagebox.showinfo(
+                message=_("Please enter your FamilySearch username and password.")
+            )
+            return
+        self.btn_valid.config(state="disabled")
+        self.info(_("Login to FamilySearch..."))
+        self.command_in_thread(lambda: self.login(username, password, save_pass))()
+
+    def login(self, username, password, save_pass=0):
+        """log in FamilySearch (worker thread)"""
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        self.logfile = open(
+            os.path.join(OUTPUT_DIR, "download.log"), "w", encoding="utf-8"
+        )
+        try:
+            fs = Session(
+                username,
+                password or None,
+                verbose=True,
+                logfile=self.logfile,
+                timeout=1,
+                # never fall back to a console prompt from the GUI
+                password_prompt=lambda: None,
+            )
+        except LoginError as exc:
+            self._login_failed(str(exc))
+            return
+        if not fs.logged:
+            self._login_failed(_("The username or password was incorrect"))
+            return
+        self.fs = fs
+        self.tree = Tree(self.fs)
+        cache.delete("lang")
+        cache.add("lang", self.fs.lang)
+        cache.delete("username")
+        cache.add("username", username)
+
+        # keep the password in the system credential store only when checked
+        try:
+            if save_pass == 1 and password:
+                credentials.save_password(username, password)
+            elif save_pass != 1:
+                credentials.delete_password(username)
+        except Exception as exc:  # pylint: disable=broad-except
+            self.fs.write_log("Unable to update stored password: %r" % exc)
+        cache.delete("save_password")
+        cache.add("save_password", save_pass)
+
+        url = "/service/tree/tree-data/reservations/person/%s/ordinances" % self.fs.fid
+        lds_account = (self.fs.get_url(url, {}, no_api=True) or {}).get("status") == "OK"
+        self.ui(self._show_options, lds_account)
+
+    def _login_failed(self, message):
+        self.fs = None
+        self.ui(messagebox.showinfo, _("Error"), message=message)
+        self.ui(self.btn_valid.config, state="normal")
+        self.info("")
+
+    def _show_options(self, lds_account):
+        """swap the sign-in form for the options form (main thread)"""
+        global _
+        _ = self.fs._
+        self.title.config(text=_("Options"))
+        self.options = Options(self.form, lds_account)
+        self.info("")
+        self.sign_in.destroy()
+        self.options.pack()
+        self.master.change_lang()
+        self.btn_valid.config(
+            command=self.start_download, state="normal", text=_("Download")
+        )
+        self.options.start_indis.add_indi(self.fs.fid)
+
+    # ------------------------------------------------------------------ #
+    # download
+    # ------------------------------------------------------------------ #
+
+    def start_download(self):
+        """read the options form and start the download (main thread)"""
+        todo = [
+            self.options.start_indis.indis[key]
+            for key in sorted(self.options.start_indis.indis)
+        ]
+        if not todo:
+            messagebox.showinfo(
+                _("Error"), message=_("Please add at least one FamilySearch ID")
+            )
+            return
+        try:
+            params = dict(
+                todo=todo,
+                ancestors=self.options.ancestors.get(),
+                descendants=self.options.descendants.get(),
+                spouse_degrees=self.options.spouse_degrees.get(),
+                spouses=self.options.spouses.get(),
+                ordinances=self.options.ordinances.get(),
+                contributors=self.options.contributors.get(),
+                sources=self.options.sources.get(),
+                memories=self.options.memories.get(),
+                media=self.options.media.get(),
+            )
+        except TclError:
+            messagebox.showinfo(
+                _("Error"), message=_("Generations and degrees must be whole numbers")
+            )
+            return
+        self.start_time = time.time()
+        self.options.destroy()
+        self.form.destroy()
+        self.title.config(text="FamilySearch to GEDCOM")
+        self.btn_valid.config(state="disabled")
+        self.info_tree = True
+        self.command_in_thread(lambda: self.download(**params))()
+
+    def download(
+        self,
+        todo,
+        ancestors=4,
+        descendants=0,
+        spouse_degrees=0,
+        spouses=False,
+        ordinances=False,
+        contributors=False,
+        sources=True,
+        memories=True,
+        media=False,
+    ):
+        """download family tree (worker thread)"""
+        spouses = spouses or spouse_degrees
+        self.tree.get_sources = bool(sources)
+        self.tree.get_memories = bool(memories)
+        media = media and memories
+        self.info(_("Downloading starting individuals..."))
+        self.tree.add_indis(todo)
+        todo = set(todo)
+        done = set()
+        for i in range(ancestors):
+            if not todo:
+                break
+            done |= todo
+            self.info(_("Downloading %s. of generations of ancestors...") % (i + 1))
+            todo = self.tree.add_parents(todo) - done
+
+        todo = set(self.tree.indi.keys())
+        # keep track of blood relatives to tell them apart from spouses later
+        lineal = set(todo)
+        done = set()
+        for i in range(descendants):
+            if not todo:
+                break
+            done |= todo
+            self.info(_("Downloading %s. of generations of descendants...") % (i + 1))
+            todo = self.tree.add_children(todo) - done
+            lineal |= todo
+
+        if spouses:
+            self.info(_("Downloading spouses and marriage information..."))
+            todo = set(self.tree.indi.keys())
+            self.tree.add_spouses(todo)
+
+        # relatives of spouses, one degree (parent/child hop) at a time
+        if spouse_degrees:
+            todo = set(self.tree.indi.keys()) - lineal
+            done = set(self.tree.indi.keys())
+            for i in range(spouse_degrees):
+                if not todo:
+                    break
+                self.info(
+                    _("Downloading %s. of degrees of spouses' relatives...") % (i + 1)
+                )
+                todo = (self.tree.add_parents(todo) | self.tree.add_children(todo)) - done
+                done |= todo
+            self.tree.add_spouses(done - lineal)
+
+        jobs = []
+        for fid, indi in self.tree.indi.items():
+            jobs.append((indi.get_notes,))
+            if ordinances:
+                jobs.append((self.tree.add_ordinances, fid))
+            if contributors:
+                jobs.append((indi.get_contributors,))
+        for fam in self.tree.fam.values():
+            jobs.append((fam.get_notes,))
+            if contributors:
+                jobs.append((fam.get_contributors,))
+
+        self.info(
+            _("Downloading notes")
+            + (
+                (("," if contributors else _(" and")) + _(" ordinances"))
+                if ordinances
+                else ""
+            )
+            + (_(" and contributors") if contributors else "")
+            + "..."
+        )
+        self.tree.run_parallel(jobs)
+
+        # attached photos, documents and audio files go to output/media
+        if media and self.tree.memories:
+            self.info(
+                _("Downloading %s photos, documents and audio files...")
+                % len(self.tree.memories)
+            )
+            got = self.tree.download_media(os.path.join(OUTPUT_DIR, "media"))
+            if got < len(self.tree.memories):
+                self.ui(
+                    messagebox.showinfo,
+                    _("Warning"),
+                    message=_("%s of %s files could not be downloaded (see download.log)")
+                    % (len(self.tree.memories) - got, len(self.tree.memories)),
+                )
+
+        self.tree.reset_num()
+        self.ui(self.btn_valid.config, command=self.save, state="normal", text=_("Save"))
+        self.info(_("Success ! Click below to save your GEDCOM file"))
+
+    def save(self):
+        """save the GEDCOM file"""
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        filename = filedialog.asksaveasfilename(
+            title=_("Save as"),
+            initialdir=OUTPUT_DIR,
+            initialfile="out.ged",
+            defaultextension=".ged",
+            filetypes=(("GEDCOM", ".ged"), (_("All files"), "*.*")),
+        )
+        if not filename:
+            return
+        with open(filename, "w", encoding="utf-8") as file:
+            self.tree.print(file)
 
 
 class FStoGEDCOM(Notebook):

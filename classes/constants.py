@@ -5,6 +5,9 @@ VERSION = "1.1.2"
 # Subject to change: see https://www.familysearch.org/developers/docs/api/tree/Persons_resource
 MAX_PERSONS = 200
 
+# concurrent requests when no session is available (see session.DEFAULT_MAX_THREADS)
+DEFAULT_MAX_THREADS = 8
+
 FACT_TAGS = {
     "http://gedcomx.org/Birth": "BIRT",
     "http://gedcomx.org/Christening": "CHR",

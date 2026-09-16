@@ -7,13 +7,18 @@ import sys
 import time
 from urllib.parse import unquote
 import getpass
-import asyncio
 import argparse
 
 # local imports
 from classes import credentials
 from classes.tree import Tree
-from classes.session import Session
+from classes.session import (
+    Session,
+    LoginError,
+    DEFAULT_RATE_LIMIT,
+    DEFAULT_MAX_THREADS,
+    DEFAULT_BUDGET_MS,
+)
 
 
 
@@ -114,6 +119,27 @@ def main():
         help="Add LDS ordinances (need LDS account) [False]",
     )
     parser.add_argument(
+        "--media-dir",
+        metavar="<DIR>",
+        type=str,
+        default=None,
+        help="Download attached photos, documents and audio files into this "
+        "folder and reference them from the GEDCOM [off]",
+    )
+    parser.add_argument(
+        "--no-sources",
+        action="store_true",
+        default=False,
+        help="Do not download or save sources [False]",
+    )
+    parser.add_argument(
+        "--no-memories",
+        action="store_true",
+        default=False,
+        help="Do not download or save memories: photos, documents, audio and "
+        "text stories [False]",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -129,10 +155,27 @@ def main():
         help="Timeout in seconds [60]",
     )
     parser.add_argument(
+        "--budget",
+        metavar="<INT>",
+        type=int,
+        default=DEFAULT_BUDGET_MS,
+        help="FamilySearch server processing time to use per minute, in ms "
+        "(FamilySearch throttles on this; their example limit is 18000) [%s]"
+        % DEFAULT_BUDGET_MS,
+    )
+    parser.add_argument(
         "--rate-limit",
         metavar="<INT>",
         type=int,
-        help="Max # requests per second",
+        default=DEFAULT_RATE_LIMIT,
+        help="Hard ceiling on requests per second, all threads [%s]" % DEFAULT_RATE_LIMIT,
+    )
+    parser.add_argument(
+        "--threads",
+        metavar="<INT>",
+        type=int,
+        default=DEFAULT_MAX_THREADS,
+        help="Max concurrent requests [%s]" % DEFAULT_MAX_THREADS,
     )
     parser.add_argument(
         "--show-password",
@@ -235,17 +278,23 @@ def main():
 
     # initialize a FamilySearch session and a family tree object
     print("Login to FamilySearch...", file=sys.stderr)
-    fs = Session(
-        args.username,
-        args.password,
-        args.client_id,
-        args.redirect_uri,
-        args.verbose,
-        args.logfile,
-        args.timeout,
-        args.rate_limit,
-        use_token_cache=not args.no_token_cache,
-    )
+    try:
+        fs = Session(
+            args.username,
+            args.password,
+            args.client_id,
+            args.redirect_uri,
+            args.verbose,
+            args.logfile,
+            args.timeout,
+            args.rate_limit,
+            use_token_cache=not args.no_token_cache,
+            max_threads=args.threads,
+            budget_ms=args.budget,
+            password_prompt=lambda: getpass.getpass("Enter FamilySearch password: "),
+        )
+    except LoginError as exc:
+        sys.exit(str(exc))
     if not fs.logged:
         sys.exit(2)
 
@@ -265,6 +314,14 @@ def main():
             )
     _ = fs._
     tree = Tree(fs)
+    tree.get_sources = not args.no_sources
+    tree.get_memories = not args.no_memories
+    if args.no_memories and args.media_dir:
+        print(
+            "WARNING: --media-dir is ignored because --no-memories is set",
+            file=sys.stderr,
+        )
+        args.media_dir = None
 
     # check LDS account
     if args.get_ordinances:
@@ -333,22 +390,18 @@ def main():
             tree.add_spouses(done - lineal)
 
         # download ordinances, notes and contributors
-        async def download_stuff(loop):
-            futures = set()
-            for fid, indi in tree.indi.items():
-                futures.add(loop.run_in_executor(None, indi.get_notes))
-                if args.get_ordinances:
-                    futures.add(loop.run_in_executor(None, tree.add_ordinances, fid))
-                if args.get_contributors:
-                    futures.add(loop.run_in_executor(None, indi.get_contributors))
-            for fam in tree.fam.values():
-                futures.add(loop.run_in_executor(None, fam.get_notes))
-                if args.get_contributors:
-                    futures.add(loop.run_in_executor(None, fam.get_contributors))
-            for future in futures:
-                await future
+        jobs = []
+        for fid, indi in tree.indi.items():
+            jobs.append((indi.get_notes,))
+            if args.get_ordinances:
+                jobs.append((tree.add_ordinances, fid))
+            if args.get_contributors:
+                jobs.append((indi.get_contributors,))
+        for fam in tree.fam.values():
+            jobs.append((fam.get_notes,))
+            if args.get_contributors:
+                jobs.append((fam.get_contributors,))
 
-        loop = asyncio.get_event_loop()
         print(
             _("Downloading notes")
             + (
@@ -360,7 +413,22 @@ def main():
             + "...",
             file=sys.stderr,
         )
-        loop.run_until_complete(download_stuff(loop))
+        tree.run_parallel(jobs)
+
+        # download attached photos, documents and audio files
+        if args.media_dir and tree.memories:
+            print(
+                _("Downloading %s photos, documents and audio files...")
+                % len(tree.memories),
+                file=sys.stderr,
+            )
+            got = tree.download_media(args.media_dir)
+            if got < len(tree.memories):
+                print(
+                    "WARNING: %s of %s files could not be downloaded (see log)"
+                    % (len(tree.memories) - got, len(tree.memories)),
+                    file=sys.stderr,
+                )
 
     finally:
         # compute number for family relationships and print GEDCOM file

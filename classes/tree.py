@@ -1,14 +1,17 @@
+import os
 import sys
 import re
 import time
-import asyncio
-from urllib.parse import unquote
+import mimetypes
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote, urlparse
 
 # global imports
 import babelfish
 
 # local imports
 from classes.constants import (
+    DEFAULT_MAX_THREADS,
     MAX_PERSONS,
     FACT_EVEN,
     FACT_TAGS,
@@ -187,28 +190,79 @@ class Fact:
 
 
 class Memorie:
-    """GEDCOM Memorie class
+    """GEDCOM Memorie class (a FamilySearch photo, document or audio file)
     :param data: FS Memorie data
     """
 
     def __init__(self, data=None):
-        self.description = self.url = None
+        self.description = self.url = self.title = self.media_type = None
+        self.local_path = None
         if data and "links" in data:
             self.url = data["about"]
+            self.media_type = data.get("mediaType")
             if "titles" in data:
-                self.description = data["titles"][0]["value"]
+                self.title = self.description = data["titles"][0]["value"]
             if "descriptions" in data:
                 self.description = (
                     "" if not self.description else self.description + "\n"
                 ) + data["descriptions"][0]["value"]
 
+    @property
+    def artifact_id(self):
+        """the FamilySearch artifact id, taken from the file URL"""
+        parts = [p for p in urlparse(self.url or "").path.split("/") if p]
+        return parts[-2] if len(parts) >= 2 else None
+
+    @property
+    def extension(self):
+        """file extension from the URL, else from the media type"""
+        ext = os.path.splitext(urlparse(self.url or "").path)[1]
+        if not ext and self.media_type:
+            ext = mimetypes.guess_extension(self.media_type) or ""
+        return ext.lower()
+
+    def filename(self):
+        """filesystem-safe name: '<title> (<artifact id>).<ext>'"""
+        title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", self.title or "").strip(" .")
+        title = re.sub(r"\s+", " ", title)[:60].strip()
+        name = "%s (%s)" % (title, self.artifact_id) if title else self.artifact_id
+        return name + self.extension
+
+    def download(self, fs, media_dir):
+        """fetch the file into media_dir (skipped if already there)"""
+        if not (self.url and self.artifact_id):
+            return False
+        path = os.path.join(media_dir, self.filename())
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            self.local_path = path
+            return True
+        if fs.download_file(self.url, path):
+            self.local_path = path
+            return True
+        return False
+
     def print(self, file=sys.stdout):
-        """print Memorie in GEDCOM format"""
-        file.write("1 OBJE\n2 FORM URL\n")
+        """print Memorie in GEDCOM format; a downloaded file is referenced by a
+        path relative to the GEDCOM file, otherwise by its FamilySearch URL
+        """
+        if self.local_path:
+            form = self.extension.lstrip(".") or "URL"
+            ged_dir = os.path.dirname(getattr(file, "name", "") or "")
+            try:
+                location = os.path.relpath(self.local_path, ged_dir or os.curdir)
+            except ValueError:  # different drive on Windows
+                location = os.path.abspath(self.local_path)
+            location = location.replace(os.sep, "/")
+        elif self.url and not re.match(r"https?://", self.url):
+            # a local path read back from a GEDCOM file (merge): keep it as is
+            form, location = self.extension.lstrip(".") or "URL", self.url
+        else:
+            form, location = "URL", self.url
+        file.write("1 OBJE\n2 FORM %s\n" % form)
         if self.description:
             file.write(cont("2 TITL " + self.description))
-        if self.url:
-            file.write(cont("2 FILE " + self.url))
+        if location:
+            file.write(cont("2 FILE " + location))
 
 
 class Name:
@@ -353,7 +407,7 @@ class Indi:
                         )
                     else:
                         self.facts.add(Fact(x, self.tree))
-            if "sources" in data:
+            if "sources" in data and self.tree.get_sources:
                 sources = self.tree.fs.get_url(
                     "/platform/tree/persons/%s/sources" % self.fid
                 )
@@ -371,7 +425,7 @@ class Indi:
                         self.sources.add(
                             (self.tree.sources[source["id"]], quotes[source["id"]])
                         )
-            for evidence in data.get("evidence", []):
+            for evidence in data.get("evidence", []) if self.tree.get_memories else []:
                 memory_id, *_ = evidence["id"].partition("-")
                 url = "/platform/memories/memories/%s" % memory_id
                 memorie = self.tree.fs.get_url(url)
@@ -385,7 +439,7 @@ class Indi:
                             )
                             self.notes.add(Note(text, self.tree))
                         else:
-                            self.memories.add(Memorie(x))
+                            self.memories.add(self.tree.add_memorie(x))
 
     def add_fams(self, fams):
         """add family fid (for spouse or parent)"""
@@ -550,7 +604,7 @@ class Fam:
                 if "facts" in data["relationships"][0]:
                     for x in data["relationships"][0]["facts"]:
                         self.facts.add(Fact(x, self.tree))
-                if "sources" in data["relationships"][0]:
+                if "sources" in data["relationships"][0] and self.tree.get_sources:
                     quotes = dict()
                     for x in data["relationships"][0]["sources"]:
                         quotes[x["descriptionId"]] = (
@@ -646,30 +700,47 @@ class Tree:
         self.fam = dict()
         self.notes = list()
         self.sources = dict()
+        self.memories = dict()
         self.places = dict()
         self.display_name = self.lang = None
+        # what to fetch per person/couple; turning these off also skips the
+        # corresponding API requests
+        self.get_sources = True
+        self.get_memories = True
         if fs:
             self.display_name = fs.display_name
             self.lang = babelfish.Language.fromalpha2(fs.lang).name
+
+    def add_memorie(self, data):
+        """return the shared Memorie for a FS source description (one per file)"""
+        memorie = Memorie(data)
+        return self.memories.setdefault(memorie.url or id(memorie), memorie)
+
+    def download_media(self, media_dir):
+        """download every attached photo, document and audio file into media_dir
+        :return: number of files now available locally
+        """
+        os.makedirs(media_dir, exist_ok=True)
+        memories = [m for m in self.memories.values() if m.url]
+        self.run_parallel((m.download, self.fs, media_dir) for m in memories)
+        return sum(1 for m in memories if m.local_path)
+
+    def run_parallel(self, jobs):
+        """run (callable, *args) jobs in a bounded thread pool and wait for all;
+        the pool size matches the session so the rate limiter is not swamped
+        """
+        workers = self.fs.max_threads if self.fs else DEFAULT_MAX_THREADS
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(job[0], *job[1:]) for job in jobs]
+            for future in futures:
+                future.result()
 
     def add_indis(self, fids):
         """add individuals to the family tree
         :param fids: an iterable of fid
         """
 
-        async def add_datas(loop, data):
-            futures = set()
-            for person in data["persons"]:
-                self.indi[person["id"]] = Indi(person["id"], self)
-                futures.add(
-                    loop.run_in_executor(None, self.indi[person["id"]].add_data, person)
-                )
-            for future in futures:
-                await future
-
         new_fids = [fid for fid in fids if fid and fid not in self.indi]
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         while new_fids:
             data = self.fs.get_url(
                 "/platform/tree/persons?pids=" + ",".join(new_fids[:MAX_PERSONS])
@@ -682,7 +753,12 @@ class Tree:
                                 str(place["latitude"]),
                                 str(place["longitude"]),
                             )
-                loop.run_until_complete(add_datas(loop, data))
+                for person in data["persons"]:
+                    self.indi[person["id"]] = Indi(person["id"], self)
+                self.run_parallel(
+                    (self.indi[person["id"]].add_data, person)
+                    for person in data["persons"]
+                )
                 if "childAndParentsRelationships" in data:
                     for rel in data["childAndParentsRelationships"]:
                         father = (
@@ -778,22 +854,9 @@ class Tree:
         :param fids: a set of fid
         """
 
-        async def add(loop, rels):
-            futures = set()
-            for father, mother, relfid in rels:
-                if (father, mother) in self.fam:
-                    futures.add(
-                        loop.run_in_executor(
-                            None, self.fam[(father, mother)].add_marriage, relfid
-                        )
-                    )
-            for future in futures:
-                await future
-
         rels = set()
         for fid in fids & self.indi.keys():
             rels |= self.indi[fid].spouses
-        loop = asyncio.get_event_loop()
         if rels:
             self.add_indis(
                 set.union(*({father, mother} for father, mother, relfid in rels))
@@ -803,7 +866,11 @@ class Tree:
                     self.indi[father].add_fams((father, mother))
                     self.indi[mother].add_fams((father, mother))
                     self.add_fam(father, mother)
-            loop.run_until_complete(add(loop, rels))
+            self.run_parallel(
+                (self.fam[(father, mother)].add_marriage, relfid)
+                for father, mother, relfid in rels
+                if (father, mother) in self.fam
+            )
 
     def add_children(self, fids):
         """add children relationships
