@@ -82,13 +82,26 @@ the two together:
 python getmyancestors.py -i LF7T-Y4C -o output/out.ged --media-dir output/media
 ```
 
-Leave out sources or memories. Both are skipped at download time, so the run
-also makes far fewer requests. Text stories are memories too, so
+Leave out sources, memories or notes. Each is skipped at download time, so the
+run also makes far fewer requests. Text stories are memories too, so
 `--no-memories` drops those notes as well:
 
 ```
 python getmyancestors.py -i LF7T-Y4C -o output/out.ged --no-sources --no-memories
 ```
+
+`--no-notes` drops the notes attached to each person and each couple. That is
+**one request per person and one per couple**, so on a deep tree it is by far
+the biggest saving available — usually more than halving the number of
+requests. Life sketches, memory stories and contributors are separate features
+and are kept:
+
+```
+python getmyancestors.py -a 6 -i LF7T-Y4C -o output/out.ged --no-notes
+```
+
+The **Calls by cost** table tells you whether it was worth it: if `tree/notes`
+is the top row, that is what `--no-notes` would have skipped.
 
 Merge two GEDCOM files:
 
@@ -101,6 +114,77 @@ Graphical interface:
 ```
 python fstogedcom.py
 ```
+
+Logging
+-------
+
+Both front ends report the same messages. The default is quiet enough to read
+while a download runs: one line per phase, plus anything that was skipped,
+retried or failed.
+
+The command line walks up and down that with `-v` and `-q`:
+
+| flag | console shows |
+| --- | --- |
+| `-qq` | errors only |
+| `-q` | warnings and errors |
+| *(none)* | the above, plus progress |
+| `-v` | plus one line per request |
+| `-vv` | plus the status code and processing time of every response |
+
+```
+python getmyancestors.py -i LF7T-Y4C -o output/out.ged -v
+```
+
+The important part: `--logfile` always records everything, whatever the console
+is set to. So a quiet console does not mean a quiet log, and `-qq -l out.log` is
+a good way to get a full trace without it scrolling past:
+
+```
+python getmyancestors.py -i LF7T-Y4C -o output/out.ged -qq -l output/out.log
+```
+
+A run ends with a count of what it downloaded and a count of the warnings and
+errors it hit along the way. Unexpected failures are reported as one readable
+line; the traceback is kept for `-vv`.
+
+In the GUI, the same log appears in the **Log** panel at the bottom of the
+window, from the sign-in onwards. **Verbose log** adds the per-request lines,
+**Clear log** empties it, and **Save log...** writes it to a file. Whatever the
+panel is showing, `output/download.log` gets every line.
+
+A run also ends with a table of what each sort of call cost, so you can see
+what the budget was actually spent on:
+
+```
+tree/notes                 1200 calls   180,000 ms total     150 ms avg
+tree                       800 calls    32,000 ms total      40 ms avg
+media                       45 calls    31,500 ms total     700 ms avg
+```
+
+The rows are ordered by total server processing time, which is what the budget
+is spent in. The kinds are the shape of the API path (`tree/notes`,
+`tree/sources`, `media`, `users`...), so every individual's notes call rolls up
+into one line instead of a thousand. This is the quickest way to see that, say,
+`--no-sources` would cut the run's processing time by half.
+
+### Why is the download going so slowly?
+
+The GUI shows an **API budget** bar above the log, and a **Calls by cost** table
+under it. The bar is the sliding one-minute total of `X-PROCESSING-TIME` against
+the budget, and the line under it says what is actually holding requests back:
+
+| the line reads | meaning |
+| --- | --- |
+| `N request(s) in flight, M ms average cost` | running normally |
+| `Paused: N request(s) waiting for budget, free again in Xs` | the budget is spent; requests resume when the oldest charge leaves the window |
+| `Paused: rate limited by FamilySearch, resuming in Xs` | a 429 (or 503) came back, and every thread is paused |
+| `Paused: budget cut to N ms after a 429` | a 429 already lowered the budget; the bar is now against a smaller ceiling |
+
+The most expensive kind of call is also named under the bar, so a quiet run
+comes with an explanation rather than just looking stuck. Media downloads are
+usually the expensive ones, and the table shows the average so you can judge
+whether `--media-dir` is worth the wait.
 
 Rate limiting
 -------------
@@ -140,9 +224,11 @@ Run `python getmyancestors.py -h` for the full list. The main ones:
 | `--media-dir DIR` | download attached photos, documents and audio into DIR |
 | `--no-sources` | skip sources entirely |
 | `--no-memories` | skip memories: photos, documents, audio and text stories |
+| `--no-notes` | skip the notes attached to each person and each couple (one request each) |
 | `-o FILE` | output GEDCOM (default stdout) |
-| `-l FILE` | log file (default stderr) |
-| `-v` | verbose |
+| `-l FILE` | log file: always every message, whatever `-v` / `-q` say |
+| `-v`, `-vv` | more on the console (see [Logging](#logging)) |
+| `-q`, `-qq` | less on the console |
 | `--budget N` | server processing time to use per minute, in ms (default 15000) |
 | `--rate-limit N` | hard ceiling on requests per second, all threads (default 20) |
 | `--threads N` | max concurrent requests (default 8) |
@@ -157,7 +243,7 @@ Layout
 getmyancestors.py     command line downloader
 fstogedcom.py         GUI (fstogedcom.png is its icon)
 mergemyancestors.py   merge GEDCOM files
-classes/              shared code: session, tree, gedcom, gui, credentials
+classes/              shared code: session, tree, gedcom, gui, credentials, logs
 output/               GEDCOM files, logs and downloaded media (ignored by git)
 .env                  FS_USERNAME (ignored by git)
 ```

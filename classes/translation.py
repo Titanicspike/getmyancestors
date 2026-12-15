@@ -107,6 +107,22 @@ translations = {
         "fr": "Téléchargement des conjoints et des informations de mariage..."
     },
     "Downloading notes": {"fr": "Téléchargement des notes"},
+    "Downloading %s...": {"fr": "Téléchargement de %s..."},
+    "notes": {"fr": "notes"},
+    "ordinances": {"fr": "ordonnances"},
+    "contributors": {"fr": "contributeurs"},
+    "Nothing left to download for each person": {
+        "fr": "Plus rien à télécharger pour chaque personne"
+    },
+    "Generation %s of ancestors": {"fr": "Génération %s d'ancêtres"},
+    "Generation %s of descendants": {"fr": "Génération %s de descendants"},
+    "Degree %s of spouses' relatives": {
+        "fr": "Degré %s de parents par alliance"
+    },
+    "Spouses and marriage information": {
+        "fr": "Conjoints et informations de mariage"
+    },
+    "Spouses of relatives": {"fr": "Conjoints des parents"},
     " and": {"fr": " et"},
     " ordinances": {"fr": " des ordonnances"},
     " and contributors": {"fr": " et des contributeurs"},
@@ -183,5 +199,44 @@ translations = {
     "Elapsed time: %s:%s": {"fr": "Temps écoulé : %s:%s"},
     "Please enter your FamilySearch username and password.": {
         "fr": "Veuillez entrer votre nom d'utilisateur et votre mot de passe FamilySearch."
+    },
+    "Log": {"fr": "Journal"},
+    "Clear log": {"fr": "Effacer le journal"},
+    "Save log...": {"fr": "Enregistrer le journal..."},
+    "Save log as": {"fr": "Enregistrer le journal sous"},
+    "Verbose log": {"fr": "Journal détaillé"},
+    "Verbose log on: one line per request": {
+        "fr": "Journal détaillé activé : une ligne par requête"
+    },
+    "Verbose log off": {"fr": "Journal détaillé désactivé"},
+    "Unable to write the log: ": {
+        "fr": "Impossible d'écrire le journal : "
+    },
+    "API budget": {"fr": "Budget API"},
+    "API budget: %s/%s ms": {"fr": "Budget API : %s/%s ms"},
+    "Paused: ": {"fr": "En pause : "},
+    "rate limited by FamilySearch, resuming in %.0fs": {
+        "fr": "limité par FamilySearch, reprise dans %.0fs"
+    },
+    "%s request(s) waiting for budget, free again in %.0fs": {
+        "fr": "%s requête(s) en attente de budget, disponible dans %.0fs"
+    },
+    "budget cut to %s ms after a 429": {
+        "fr": "budget réduit à %s ms après un 429"
+    },
+    "%s request(s) in flight, %s ms average cost": {
+        "fr": "%s requête(s) en cours, %s ms de coût moyen"
+    },
+    "Calls by cost": {"fr": "Appels par coût"},
+    "Kind": {"fr": "Type"},
+    "Calls": {"fr": "Appels"},
+    "Total ms": {"fr": "Total ms"},
+    "Avg ms": {"fr": "Moy. ms"},
+    "no calls yet": {"fr": "aucun appel pour l'instant"},
+    "Add notes attached to each person and couple": {
+        "fr": "Ajouter les notes de chaque personne et de chaque couple"
+    },
+    "Most expensive: %s (%s calls, %s ms)": {
+        "fr": "Le plus coûteux : %s (%s appels, %s ms)"
     },
 }

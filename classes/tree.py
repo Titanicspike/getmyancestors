@@ -20,6 +20,7 @@ from classes.constants import (
     PEDI_TYPES,
     VERSION,
 )
+from classes.logs import DEBUG, ERROR, INFO
 
 
 # getmyancestors classes and functions
@@ -452,6 +453,8 @@ class Indi:
 
     def get_notes(self):
         """retrieve individual notes"""
+        if not self.tree.get_notes:
+            return
         notes = self.tree.fs.get_url("/platform/tree/persons/%s/notes" % self.fid)
         if notes:
             for n in notes["persons"][0]["notes"]:
@@ -617,7 +620,7 @@ class Fam:
                         sources = self.tree.fs.get_url(
                             "/platform/tree/couple-relationships/%s/sources" % self.fid
                         )
-                        for source in sources["sourceDescriptions"]:
+                        for source in (sources or {}).get("sourceDescriptions", []):
                             if (
                                 source["id"] in new_sources
                                 and source["id"] not in self.tree.sources
@@ -626,13 +629,15 @@ class Fam:
                                     source, self.tree
                                 )
                     for source_fid in quotes:
-                        self.sources.add(
-                            (self.tree.sources[source_fid], quotes[source_fid])
-                        )
+                        # absent when the sources could not be fetched
+                        if source_fid in self.tree.sources:
+                            self.sources.add(
+                                (self.tree.sources[source_fid], quotes[source_fid])
+                            )
 
     def get_notes(self):
         """retrieve marriage notes"""
-        if self.fid:
+        if self.fid and self.tree.get_notes:
             notes = self.tree.fs.get_url(
                 "/platform/tree/couple-relationships/%s/notes" % self.fid
             )
@@ -702,11 +707,22 @@ class Tree:
         self.sources = dict()
         self.memories = dict()
         self.places = dict()
+        # FamilySearch IDs merged into another record: old fid -> surviving fid
+        self.merged = dict()
+        # IDs FamilySearch has nothing for (deleted, or not visible to us), so
+        # they are not asked for again
+        self.not_found = set()
         self.display_name = self.lang = None
         # what to fetch per person/couple; turning these off also skips the
         # corresponding API requests
         self.get_sources = True
         self.get_memories = True
+        # the per-person and per-couple notes, fetched with one request each.
+        # This is the single biggest source of requests in a deep tree, so it
+        # has its own switch; notes that come inside the person record
+        # (life sketches), from memories or from contributors are separate
+        # features and are not affected.
+        self.get_notes = True
         if fs:
             self.display_name = fs.display_name
             self.lang = babelfish.Language.fromalpha2(fs.lang).name
@@ -716,35 +732,150 @@ class Tree:
         memorie = Memorie(data)
         return self.memories.setdefault(memorie.url or id(memorie), memorie)
 
+    def write_log(self, text, level=INFO):
+        """log a progress line; a tree built without a session (the merge
+        tool) has nowhere to log to, so this is then a no-op
+        """
+        if self.fs:
+            self.fs.log.log(level, text)
+
     def download_media(self, media_dir):
         """download every attached photo, document and audio file into media_dir
         :return: number of files now available locally
         """
         os.makedirs(media_dir, exist_ok=True)
         memories = [m for m in self.memories.values() if m.url]
-        self.run_parallel((m.download, self.fs, media_dir) for m in memories)
-        return sum(1 for m in memories if m.local_path)
+        total = len(memories)
+        self.write_log("Downloading %s media files into %s" % (total, media_dir))
+        # report as we go, and never more than once per percent
+        step = max(1, total // 100)
+        self._media_done = 0
+
+        def one(memory):
+            """download a single file, then report progress"""
+            try:
+                return memory.download(self.fs, media_dir)
+            finally:
+                self._media_done += 1
+                # report at most once per percent, and always the last one
+                if not total or not (
+                    self._media_done % step and self._media_done != total
+                ):
+                    self.write_log(
+                        "%s of %s media files downloaded" % (self._media_done, total),
+                        DEBUG,
+                    )
+
+        started = time.time()
+        self.run_parallel((one, m) for m in memories)
+        got = sum(1 for m in memories if m.local_path)
+        self.write_log(
+            "%s of %s media files downloaded in %s seconds"
+            % (got, total, int(time.time() - started))
+        )
+        if total and got < total:
+            # the caller tells the user about this, so keep it out of the
+            # warning count and leave it here for the log
+            self.write_log(
+                "%s media files could not be downloaded" % (total - got), DEBUG
+            )
+        return got
 
     def run_parallel(self, jobs):
         """run (callable, *args) jobs in a bounded thread pool and wait for all;
         the pool size matches the session so the rate limiter is not swamped
         """
         workers = self.fs.max_threads if self.fs else DEFAULT_MAX_THREADS
+        jobs = list(jobs)
+        if jobs:
+            self.write_log(
+                "Running %s jobs on %s threads" % (len(jobs), workers), DEBUG
+            )
+        started = time.time()
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(job[0], *job[1:]) for job in jobs]
             for future in futures:
                 future.result()
+        if jobs:
+            self.write_log(
+                "%s jobs done in %s seconds" % (len(jobs), int(time.time() - started)),
+                DEBUG,
+            )
+
+    def resolve(self, fid):
+        """the fid a person is now kept under, following merges"""
+        seen = set()
+        while fid in self.merged and fid not in seen:
+            seen.add(fid)
+            fid = self.merged[fid]
+        return fid
+
+    def _follow_merges(self, fids):
+        """find out where people missing from a batch answer went
+
+        The batch endpoint silently leaves out a person who was merged into
+        another record. Asking for that person on their own is redirected to
+        the surviving record, which tells us the new fid.
+        :return: the surviving fids found
+        """
+        found = dict()
+
+        def one(fid):
+            url = "/platform/tree/persons/%s" % fid
+            data = self.fs.get_url(url)
+            persons = (data or {}).get("persons") or []
+            new = persons[0].get("id") if persons else None
+            if new and new != fid:
+                found[fid] = new
+            elif url not in self.fs.failed_urls:
+                # after a failed request we do not know: leave it to be retried
+                self.not_found.add(fid)
+
+        self.run_parallel((one, fid) for fid in fids)
+        for old, new in sorted(found.items()):
+            self.write_log("%s was merged into %s on FamilySearch" % (old, new))
+        if found:
+            self.merged.update(found)
+            self._remap_merged()
+        return set(found.values())
+
+    def _remap_merged(self):
+        """rewrite every stored link that still uses a merged fid"""
+        r = self.resolve
+        for indi in self.indi.values():
+            indi.parents = {(r(f), r(m)) for f, m in indi.parents}
+            indi.parents_pedi = {
+                (r(f), r(m)): pedi for (f, m), pedi in indi.parents_pedi.items()
+            }
+            indi.children = {(r(f), r(m), r(c)) for f, m, c in indi.children}
+            indi.spouses = {(r(a), r(b), rel) for a, b, rel in indi.spouses}
 
     def add_indis(self, fids):
         """add individuals to the family tree
-        :param fids: an iterable of fid
+        :param fids: an iterable of fid; merged fids are followed to the
+            record they were merged into
         """
-
-        new_fids = [fid for fid in fids if fid and fid not in self.indi]
-        while new_fids:
-            data = self.fs.get_url(
-                "/platform/tree/persons?pids=" + ",".join(new_fids[:MAX_PERSONS])
+        r = self.resolve
+        new_fids = list(
+            dict.fromkeys(
+                r(fid)
+                for fid in fids
+                if fid and r(fid) not in self.indi and r(fid) not in self.not_found
             )
+        )
+        requested = list()
+        while new_fids:
+            url = "/platform/tree/persons?pids=" + ",".join(new_fids[:MAX_PERSONS])
+            data = self.fs.get_url(url)
+            if url in self.fs.failed_urls:
+                # nothing was learnt about these people, so they are not merged
+                # or missing: leave them out and let a later call ask again
+                self.write_log(
+                    "%s individuals could not be fetched" % len(new_fids[:MAX_PERSONS]),
+                    ERROR,
+                )
+            else:
+                requested += new_fids[:MAX_PERSONS]
             if data:
                 if "places" in data:
                     for place in data["places"]:
@@ -755,19 +886,26 @@ class Tree:
                             )
                 for person in data["persons"]:
                     self.indi[person["id"]] = Indi(person["id"], self)
+                self.write_log(
+                    "Fetched %s individuals (%s in the tree)"
+                    % (len(data["persons"]), len(self.indi)),
+                    DEBUG,
+                )
                 self.run_parallel(
                     (self.indi[person["id"]].add_data, person)
                     for person in data["persons"]
                 )
                 if "childAndParentsRelationships" in data:
                     for rel in data["childAndParentsRelationships"]:
-                        father = (
+                        father = r(
                             rel["parent1"]["resourceId"] if "parent1" in rel else None
                         )
-                        mother = (
+                        mother = r(
                             rel["parent2"]["resourceId"] if "parent2" in rel else None
                         )
-                        child = rel["child"]["resourceId"] if "child" in rel else None
+                        child = r(
+                            rel["child"]["resourceId"] if "child" in rel else None
+                        )
                         if child in self.indi:
                             self.indi[child].parents.add((father, mother))
                             pedis = set(
@@ -789,8 +927,8 @@ class Tree:
                 if "relationships" in data:
                     for rel in data["relationships"]:
                         if rel["type"] == "http://gedcomx.org/Couple":
-                            person1 = rel["person1"]["resourceId"]
-                            person2 = rel["person2"]["resourceId"]
+                            person1 = r(rel["person1"]["resourceId"])
+                            person2 = r(rel["person2"]["resourceId"])
                             relfid = rel["id"]
                             if person1 in self.indi:
                                 self.indi[person1].spouses.add(
@@ -801,6 +939,14 @@ class Tree:
                                     (person1, person2, relfid)
                                 )
             new_fids = new_fids[MAX_PERSONS:]
+
+        # anyone asked for but not sent back may have been merged: follow
+        # them to the surviving record and fetch that instead
+        missing = [fid for fid in requested if fid not in self.indi]
+        if missing and self.fs:
+            survivors = self._follow_merges(missing)
+            if survivors:
+                self.add_indis(survivors)
 
     def add_fam(self, father, mother):
         """add a family to the family tree
@@ -847,7 +993,8 @@ class Tree:
                     and father in self.indi
                 ):
                     self.add_trio(father, mother, fid)
-        return set(filter(None, parents))
+        # a parent may have turned out to be merged into another record
+        return set(filter(None, (self.resolve(p) for p in parents)))
 
     def add_spouses(self, fids):
         """add spouse relationships
@@ -861,6 +1008,8 @@ class Tree:
             self.add_indis(
                 set.union(*({father, mother} for father, mother, relfid in rels))
             )
+            r = self.resolve
+            rels = {(r(father), r(mother), relfid) for father, mother, relfid in rels}
             for father, mother, _ in rels:
                 if father in self.indi and mother in self.indi:
                     self.indi[father].add_fams((father, mother))
@@ -882,6 +1031,8 @@ class Tree:
         children = set()
         if rels:
             self.add_indis(set.union(*(set(rel) for rel in rels)))
+            r = self.resolve
+            rels = {(r(father), r(mother), r(child)) for father, mother, child in rels}
             for father, mother, child in rels:
                 if child in self.indi and (
                     mother in self.indi

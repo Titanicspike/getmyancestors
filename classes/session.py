@@ -2,6 +2,7 @@
 import getpass
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ from requests_ratelimiter import LimiterAdapter
 
 # local imports
 from classes import credentials
+from classes.logs import Log, DEBUG, INFO
 from classes.translation import translations
 
 DEFAULT_CLIENT_ID = "a02j000000KTRjpAAH"
@@ -24,11 +26,23 @@ DEFAULT_REDIRECT_URI = "https://misbach.github.io/fs-auth/index_raw.html"
 # how many times an authentication step may fail before giving up
 MAX_LOGIN_ATTEMPTS = 3
 
+# how many times a single request may ask for a new access token before
+# giving up: an expired token needs one, a token FamilySearch keeps refusing
+# needs none, and looping on it forever would hang a download
+MAX_RELOGIN_ATTEMPTS = 3
+
+# how many times a request may time out, lose its connection or get a server
+# error before it is skipped. The wait between tries doubles up to
+# MAX_RETRY_DELAY, and so does the read timeout, so that a session with a very
+# short timeout (the GUI uses 1 s) does not give up on a merely slow answer
+MAX_REQUEST_ATTEMPTS = 8
+MAX_RETRY_DELAY = 60  # seconds
+
 # FamilySearch throttles per user account on *server processing time* per
 # window (their documented example: 18 s of processing per 1 minute), and
 # reports each request's cost in the X-PROCESSING-TIME header (milliseconds).
 # See https://developers.familysearch.org/main/docs/throttling
-DEFAULT_BUDGET_MS = 15000  # processing time we allow ourselves per window
+DEFAULT_BUDGET_MS = 25000  # processing time we allow ourselves per window
 BUDGET_WINDOW = 60  # seconds
 MIN_BUDGET_MS = 3000  # floor when 429s keep shrinking the budget
 DEFAULT_RATE_LIMIT = 20  # hard ceiling on requests per second, all threads
@@ -36,6 +50,25 @@ DEFAULT_MAX_THREADS = 8  # concurrent requests
 INITIAL_BACKOFF = 5  # seconds to pause after a 429 without Retry-After
 MAX_BACKOFF = 120
 INITIAL_COST_ESTIMATE = 200.0  # ms charged for an in-flight request
+
+# path segments that name a sub-resource of a FamilySearch object: these are
+# the calls worth telling apart, because each one is made per person. The
+# collection names ("persons", "couples") are deliberately absent: they say
+# which object is being fetched, not what is being asked of it.
+SUB_RESOURCES = frozenset(
+    {
+        "notes",
+        "changes",  # the change history, which the contributors come from
+        "sources",
+        "memories",
+        "facts",
+        "relationships",
+        "portraits",
+        "ordinances",
+        "places",
+        "links",
+    }
+)
 
 
 class ProcessingBudget:
@@ -57,6 +90,11 @@ class ProcessingBudget:
         self._spent_ms = 0.0
         self._inflight = 0
         self._avg_cost = INITIAL_COST_ESTIMATE
+        # how many requests are parked in acquire() right now, and for how
+        # long: this is what "nothing is happening" looks like from outside
+        self._waiting = 0
+        self._waited_ms = 0.0
+        self._max_wait_ms = 0.0
 
     def _evict(self, now):
         while self._history and self._history[0][0] < now - self.window:
@@ -66,6 +104,9 @@ class ProcessingBudget:
 
     def acquire(self):
         """block until there is budget for one more request"""
+        # counted once per call, not once per loop iteration, so that a thread
+        # polling every 50 ms is still one waiting request and not hundreds
+        counted = False
         while True:
             with self._lock:
                 now = time.time()
@@ -75,12 +116,22 @@ class ProcessingBudget:
                     self._inflight == 0 and not self._history
                 ):
                     self._inflight += 1
+                    if counted:
+                        self._waiting -= 1
                     return
                 if self._history:
                     wait = self._history[0][0] + self.window - now
                 else:
                     wait = 0.1
-            time.sleep(min(max(wait, 0.05), 1.0))
+                wait = min(max(wait, 0.05), 1.0)
+                # record that this thread had to sit and wait, so the GUI can
+                # say why no request went out
+                if not counted:
+                    counted = True
+                    self._waiting += 1
+                self._waited_ms += wait * 1000
+                self._max_wait_ms = max(self._max_wait_ms, wait * 1000)
+            time.sleep(wait)
 
     def release(self, cost_ms=None):
         """record the cost of a finished request (None: use the estimate)"""
@@ -100,6 +151,36 @@ class ProcessingBudget:
             self._evict(time.time())
             return self._spent_ms
 
+    def snapshot(self):
+        """everything a display needs to explain what the budget is doing
+
+        :return: a dict of plain numbers, safe to read from another thread
+        """
+        with self._lock:
+            self._evict(time.time())
+            budget = self.budget_ms
+            # the spend that has to come off the top for the window to roll
+            freed = min(self._spent_ms, budget)
+            return {
+                "spent_ms": self._spent_ms,
+                "budget_ms": budget,
+                "max_budget_ms": self.max_budget_ms,
+                "window": self.window,
+                "percent": 0.0 if budget <= 0 else min(100.0, self._spent_ms * 100 / budget),
+                "inflight": self._inflight,
+                "waiting": self._waiting,
+                "waited_ms": self._waited_ms,
+                "max_wait_ms": self._max_wait_ms,
+                "avg_cost_ms": self._avg_cost,
+                # seconds until the oldest charge leaves the window, which is
+                # when the threads start moving again
+                "unblocks_in": max(
+                    0.0, self._history[0][0] + self.window - time.time()
+                ) if self._history else 0.0,
+                "shrunk": budget < self.max_budget_ms,
+                "headroom_ms": max(0.0, budget - freed),
+            }
+
     def shrink(self):
         """a 429 got through: FamilySearch's real limit is below our budget"""
         with self._lock:
@@ -117,6 +198,105 @@ class ProcessingBudget:
                 self.log("Processing budget raised to %d ms per %ds" % (new, self.window))
 
 
+def request_kind(url):
+    """label a FamilySearch URL by what it does, for the per-kind statistics
+
+    The raw URLs carry IDs, so they cannot be grouped as they are. Reducing
+    them to the shape of the path gives a handful of stable buckets ("notes",
+    "persons", "media"...) instead of thousands of distinct keys.
+    """
+    path = urlparse(url).path
+    if not path:
+        return "unknown"
+    parts = [p for p in path.split("/") if p]
+    # drop a leading platform/service
+    if parts and parts[0] in ("platform", "service"):
+        parts = parts[1:]
+    # an ID looks like ABCD-EF9; a trailing one is not a kind. These sit in the
+    # middle of a path too, so strip them wherever they appear
+    parts = [p for p in parts if not re.match(r"^[A-Z0-9]{4}-[A-Z0-9]{3}$", p)]
+    if not parts:
+        return "other"
+    kind = parts[0]
+    # a sub-resource is what actually costs: notes and changes are one
+    # call each per person, on top of the person record itself. Take the
+    # last one, so a deep path still lands on its most specific segment.
+    for part in reversed(parts[1:]):
+        if part in SUB_RESOURCES:
+            return "%s/%s" % (kind, part)
+    return kind
+
+
+class CallStats:
+    """Per-kind tally of what each sort of API call costs
+
+    Answers "which calls eat the budget": for each kind of request, how many
+    were made, how much server processing time they took in total and on
+    average, and how long they took to come back.
+    """
+
+    def __init__(self, log=None, keep=200):
+        self.log = log
+        self.keep = keep
+        self._lock = threading.Lock()
+        self._kinds = {}  # kind -> [count, processing_ms, wall_ms, max_wall_ms]
+
+    def record(self, kind, cost_ms, wall_ms):
+        """add one finished request to its kind"""
+        with self._lock:
+            row = self._kinds.get(kind)
+            if row is None:
+                row = [0, 0.0, 0.0, 0.0]
+                self._kinds[kind] = row
+            row[0] += 1
+            # a request with no X-PROCESSING-TIME still counts as time spent
+            row[1] += cost_ms or 0.0
+            row[2] += wall_ms
+            row[3] = max(row[3], wall_ms)
+
+    def snapshot(self, limit=8):
+        """the costliest kinds, for a display
+
+        :param limit: how many rows to return
+        :return: a list of dicts, most expensive first
+        """
+        with self._lock:
+            rows = [
+                {
+                    "kind": kind,
+                    "count": row[0],
+                    "processing_ms": row[1],
+                    "avg_processing_ms": row[1] / row[0] if row[0] else 0.0,
+                    "total_wall_ms": row[2],
+                    "avg_wall_ms": row[2] / row[0] if row[0] else 0.0,
+                    "max_wall_ms": row[3],
+                }
+                for kind, row in self._kinds.items()
+            ]
+        # by total processing time: that is what the budget is spent in
+        rows.sort(key=lambda r: r["processing_ms"], reverse=True)
+        return rows[:limit]
+
+    def summary(self, limit=5):
+        """a short multi-line report of the costliest kinds"""
+        rows = self.snapshot(limit)
+        if not rows:
+            return ""
+        lines = []
+        for row in rows:
+            lines.append(
+                "%-22s %5d call%s  %8s ms total  %6s ms avg"
+                % (
+                    row["kind"],
+                    row["count"],
+                    "" if row["count"] == 1 else "s",
+                    "{:,}".format(int(row["processing_ms"])),
+                    "{:,}".format(int(row["avg_processing_ms"])),
+                )
+            )
+        return "\n".join(lines)
+
+
 class LoginError(Exception):
     """raised when FamilySearch refuses the login or no password is available"""
 
@@ -126,8 +306,11 @@ class Session(requests.Session):
     :param username and password: valid FamilySearch credentials
         (password may be None: it is then only asked for interactively
         if the cached access token cannot be used)
-    :param verbose: True to active verbose mode
+    :param verbose: True to send every request line to the console too
     :param logfile: a file object or similar
+    :param log: an existing classes.logs.Log to write to; when given, the
+        verbose and logfile arguments are ignored, because the caller has
+        already decided where the lines should go
     :param timeout: time before retry a request
     :param rate_limit: hard ceiling on requests per second (default DEFAULT_RATE_LIMIT)
     :param max_threads: max concurrent requests (default DEFAULT_MAX_THREADS)
@@ -153,6 +336,7 @@ class Session(requests.Session):
         password_prompt=None,
         max_threads=None,
         budget_ms=None,
+        log=None,
     ):
         super().__init__()
         self.username = username
@@ -166,9 +350,16 @@ class Session(requests.Session):
         self.redirect_uri = redirect_uri or DEFAULT_REDIRECT_URI
         self.verbose = verbose
         self.logfile = logfile
+        self.log = log or Log(
+            stream=sys.stderr if verbose else None,
+            logfile=logfile or None,
+            level=DEBUG if verbose else INFO,
+        )
         self.timeout = timeout
         self.fid = self.lang = self.display_name = None
         self.counter = 0
+        # URLs given up on although FamilySearch may well have an answer
+        self.failed_urls = set()
         self.headers = {"User-Agent": UserAgent().firefox}
         self.max_threads = max_threads or DEFAULT_MAX_THREADS
 
@@ -179,26 +370,50 @@ class Session(requests.Session):
         self.mount("https://", adapter)
 
         # The real limit: server processing time per window, per account.
-        self.budget = ProcessingBudget(budget_ms or DEFAULT_BUDGET_MS, log=self.write_log)
+        self.budget = ProcessingBudget(
+            budget_ms or DEFAULT_BUDGET_MS, log=self.log.debug
+        )
+
+        # what each sort of call costs, so the expensive ones can be named
+        self.call_stats = CallStats(log=self.log.debug)
 
         # Shared backoff: when any thread gets a 429, every thread pauses.
         self._backoff_lock = threading.Lock()
         self._pause_until = 0.0
         self._backoff = 0
 
+        # An expired token is seen by every in-flight thread at once. They all
+        # call _relogin(); the lock makes them queue up, and _auth_generation
+        # lets all but the first reuse the token the first one obtained.
+        self._auth_lock = threading.RLock()
+        self._auth_generation = 0
+        self._thread = threading.local()
+
         self.login()
+
+    def budget_state(self):
+        """a snapshot of the request budget and the rate limiter, for a display
+        that has to explain why requests are or are not going out
+        """
+        state = self.budget.snapshot()
+        with self._backoff_lock:
+            state["throttled"] = self._pause_until - time.time() > 0
+            state["throttle_left"] = max(0.0, self._pause_until - time.time())
+        return state
 
     @property
     def logged(self):
-        return bool(self.cookies.get("fssessionid"))
+        """True when this session can authenticate FamilySearch requests.
+
+        The Bearer token is what the API actually accepts. The fssessionid
+        cookie is only set by the interactive login, so a session restored
+        from the token cache may be logged in without it.
+        """
+        return bool(self.access_token) or bool(self.cookies.get("fssessionid"))
 
     def write_log(self, text):
         """write text in the log file"""
-        log = "[%s]: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text)
-        if self.verbose:
-            sys.stderr.write(log)
-        if self.logfile:
-            self.logfile.write(log)
+        self.log.info(text)
 
     def _clear_auth(self):
         """forget the current access token and cookies"""
@@ -213,31 +428,39 @@ class Session(requests.Session):
         data = credentials.load_token(self.username)
         if not data:
             return False
-        self.write_log("Trying cached access token")
+        self.log.info("Trying the cached access token")
         self.access_token = data["access_token"]
         self.headers.update({"Authorization": f"Bearer {self.access_token}"})
         for name, value in data.get("cookies", {}).items():
             self.cookies.set(name, value)
         headers = {"Accept": "application/x-gedcomx-v1+json"}
         headers.update(self.headers)
+        self.budget.acquire()
+        cost = None
         try:
             r = self.get(
                 "https://api.familysearch.org/platform/users/current",
                 headers=headers,
                 timeout=self.timeout,
             )
+            cost = self._processing_time(r)
             r.raise_for_status()
             user = r.json()["users"][0]
         except (requests.exceptions.RequestException, ValueError, KeyError, IndexError):
-            self.write_log("Cached access token rejected")
+            self.log.warning("Cached access token rejected")
             self._clear_auth()
             credentials.delete_token(self.username)
             return False
+        finally:
+            self.budget.release(cost)
         self.fid = user["personId"]
         self.lang = user["preferredLanguage"]
         self.display_name = user["displayName"]
         self._cache_used = True
-        self.write_log("Logged in with cached access token")
+        self.log.info(
+            "Logged in with the cached access token as %s (%s)"
+            % (self.display_name, self.fid)
+        )
         return True
 
     def login(self):
@@ -270,11 +493,11 @@ class Session(requests.Session):
                 )
             try:
                 url = "https://www.familysearch.org/auth/familysearch/login"
-                self.write_log("Downloading: " + url)
+                self.log.debug("Downloading: " + url)
                 self.get(url, headers=self.headers)
                 xsrf = self.cookies["XSRF-TOKEN"]
                 url = "https://ident.familysearch.org/login"
-                self.write_log("Logging in: " + url)
+                self.log.info("Logging in: " + url)
                 res = self.post(
                     url,
                     data={
@@ -294,7 +517,7 @@ class Session(requests.Session):
                     "redirect_uri": self.redirect_uri,
                     "username": self.username,
                 }
-                self.write_log("Getting an authorization code: " + url)
+                self.log.debug("Getting an authorization code: " + url)
                 response = self.get(url, headers=self.headers, params=params)
                 response.raise_for_status()
                 try:
@@ -310,7 +533,7 @@ class Session(requests.Session):
                     )
 
                 url = "https://ident.familysearch.org/cis-web/oauth2/v3/token"
-                self.write_log("Exchanging for an access token: " + url)
+                self.log.info("Exchanging for an access token: " + url)
                 res = self.post(
                     url,
                     data={
@@ -325,25 +548,25 @@ class Session(requests.Session):
                 try:
                     data = res.json()
                 except ValueError:
-                    self.write_log("Invalid auth request")
+                    self.log.warning("Invalid auth request")
                     continue
 
                 if "access_token" not in data:
-                    self.write_log(res.text)
+                    self.log.warning("No access token in the answer: " + res.text)
                     continue
                 self.access_token = data["access_token"]
                 self.headers.update({"Authorization": f"Bearer {self.access_token}"})
 
             except requests.exceptions.ReadTimeout:
-                self.write_log("Read timed out")
+                self.log.warning("Read timed out while logging in")
                 continue
             except requests.exceptions.ConnectionError:
-                self.write_log("Connection aborted")
+                self.log.warning("Connection aborted while logging in")
                 time.sleep(self.timeout)
                 continue
             except requests.exceptions.HTTPError as exc:
                 status = exc.response.status_code if exc.response is not None else 0
-                self.write_log("HTTPError %s" % status)
+                self.log.warning("Login attempt %s failed with HTTP %s" % (attempts, status))
                 if 400 <= status < 500 and status != 429:
                     raise LoginError(
                         "FamilySearch refused the login (HTTP %s). Check the "
@@ -352,20 +575,57 @@ class Session(requests.Session):
                 time.sleep(self.timeout)
                 continue
             except KeyError:
-                self.write_log("KeyError")
+                self.log.warning("No XSRF token in the login page")
                 time.sleep(self.timeout)
                 continue
             except ValueError:
-                self.write_log("ValueError")
+                self.log.warning("Unexpected answer while logging in")
                 time.sleep(self.timeout)
                 continue
-            if self.logged:
+            # a real login is only complete once both the token and the session
+            # cookie are in place: set_current() below needs the cookie
+            if self.access_token and self.cookies.get("fssessionid"):
                 if self.use_token_cache:
                     credentials.save_token(
                         self.username, self.access_token, self.cookies.get_dict()
                     )
+                    self.log.debug("Access token cached for the next run")
                 self.set_current()
+                self.log.info(
+                    "Logged in as %s (%s)"
+                    % (self.display_name or self.username, self.fid)
+                )
                 break
+
+    def _relogin(self, generation):
+        """get a new access token after a 401 and report whether the request
+        may be retried
+
+        All in-flight threads hit the expiry at the same time, so they all end
+        up here. The first one to take the lock performs the login and bumps
+        _auth_generation; the others see the generation moved on and reuse the
+        fresh token rather than each opening its own OAuth dance.
+        """
+        if getattr(self._thread, "relogging", False):
+            # this thread is already inside login() (through set_current), and
+            # a token issued a moment ago is already being refused
+            self.log.error("A new access token was refused immediately")
+            return False
+        with self._auth_lock:
+            if self._auth_generation != generation:
+                self.log.debug("Another thread refreshed the access token")
+                return True
+            self._thread.relogging = True
+            try:
+                self.login()
+            except LoginError as exc:
+                self.log.error("Re-login failed: %s" % exc)
+                return False
+            finally:
+                self._thread.relogging = False
+            self._auth_generation += 1
+            self.log.info("Logged in again: the access token was refreshed")
+            return True
 
     def _wait_if_throttled(self):
         """sleep while a 429 backoff pause is in effect"""
@@ -396,7 +656,7 @@ class Session(requests.Session):
                 delay = self._backoff
             delay += random.uniform(0, 1)
             self._pause_until = now + delay
-            self.write_log(
+            self.log.warning(
                 "Rate limited (%s): pausing %.1f seconds (spent %d ms of processing "
                 "time in the last %ds)"
                 % (response.status_code, delay, self.budget.spent(), self.budget.window)
@@ -421,33 +681,82 @@ class Session(requests.Session):
         except (TypeError, ValueError):
             return None
 
+    def _give_up(self, url, reason):
+        """log that a request is abandoned, and remember that its answer is
+        unknown rather than empty
+        """
+        self.failed_urls.add(url)
+        self.log.error("Giving up on %s: %s" % (url, reason))
+
+    @staticmethod
+    def _error_message(response):
+        """the message in a FamilySearch error answer, or an empty string"""
+        try:
+            return response.json()["errors"][0].get("message") or ""
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return ""
+
     def get_url(self, url, headers=None, no_api=False):
-        """retrieve JSON structure from a FamilySearch URL"""
+        """retrieve JSON structure from a FamilySearch URL
+        :return: the decoded answer, or None if there is nothing to return; the
+            URL is in failed_urls when that is because the request kept failing
+        """
         self.counter += 1
+        self.failed_urls.discard(url)
         if headers is None:
             headers = {"Accept": "application/x-gedcomx-v1+json"}
-        headers.update(self.headers)
         base = "https://api.familysearch.org"
         if no_api:
             base = "https://familysearch.org"
+        # an expired token is renewed at most MAX_RELOGIN_ATTEMPTS times, so a
+        # token FamilySearch keeps refusing fails the request instead of
+        # spinning here forever
+        relogins = 0
+        generation = self._auth_generation
+        kind = request_kind(url)
+        failures = 0
+        problem = None  # what went wrong with the previous try, if retryable
         while True:
+            if problem:
+                failures += 1
+                if failures >= MAX_REQUEST_ATTEMPTS:
+                    self._give_up(url, "%s (%s attempts)" % (problem, failures))
+                    return None
+                self.log.warning("%s on %s, trying again" % (problem, url))
+                time.sleep(min(MAX_RETRY_DELAY, 2**failures))
+                problem = None
             self._wait_if_throttled()
             self.budget.acquire()
             cost = None
+            started = time.time()
+            timeout = max(
+                self.timeout, min(MAX_RETRY_DELAY, self.timeout * 2**failures)
+            )
             try:
-                self.write_log("Downloading: " + url)
-                r = self.get(base + url, timeout=self.timeout, headers=headers)
+                self.log.debug("Downloading: " + url)
+                # self.headers holds the access token: merge it in on every try,
+                # so that a retry after a re-login sends the new one
+                r = self.get(
+                    base + url, timeout=timeout, headers={**headers, **self.headers}
+                )
                 cost = self._processing_time(r)
             except requests.exceptions.ReadTimeout:
-                self.write_log("Read timed out")
+                problem = "Read timed out"
                 continue
-            except requests.exceptions.ConnectionError:
-                self.write_log("Connection aborted")
-                time.sleep(self.timeout)
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+            ):
+                problem = "Connection aborted"
                 continue
             finally:
                 self.budget.release(cost)
-            self.write_log(
+                # the wall time includes the wait for budget, which is part of
+                # why a download is slow
+                self.call_stats.record(
+                    kind, cost, (time.time() - started) * 1000
+                )
+            self.log.trace(
                 "Status code: %s (%s ms)" % (r.status_code, "?" if cost is None else int(cost))
             )
             if r.status_code == 429 or (
@@ -459,37 +768,41 @@ class Session(requests.Session):
             if r.status_code == 204:
                 return None
             if r.status_code in {404, 405, 410, 500}:
-                self.write_log("WARNING: " + url)
+                self.log.warning("Nothing at %s (HTTP %s)" % (url, r.status_code))
                 return None
             if r.status_code == 401:
-                self.login()
-                continue
-            try:
-                r.raise_for_status()
-            except requests.exceptions.HTTPError:
-                self.write_log("HTTPError")
-                if r.status_code == 403:
-                    if (
-                        "message" in r.json()["errors"][0]
-                        and r.json()["errors"][0]["message"]
-                        == "Unable to get ordinances."
-                    ):
-                        self.write_log(
-                            "Unable to get ordinances. "
-                            "Try with an LDS account or without option -c."
-                        )
-                        return "error"
-                    self.write_log(
-                        "WARNING: code 403 from %s %s"
-                        % (url, r.json()["errors"][0]["message"] or "")
+                if relogins >= MAX_RELOGIN_ATTEMPTS:
+                    self._give_up(
+                        url, "still unauthorized after %s re-logins" % relogins
                     )
                     return None
-                time.sleep(self.timeout)
+                relogins += 1
+                self.log.info("Access token expired, logging in again")
+                if not self._relogin(generation):
+                    self._give_up(url, "could not log in again")
+                    return None
+                generation = self._auth_generation
                 continue
+            if r.status_code == 408 or r.status_code > 500:
+                problem = "HTTP %s" % r.status_code
+                continue
+            if r.status_code >= 400:
+                # any other refusal would only be repeated
+                message = self._error_message(r)
+                if r.status_code == 403 and message == "Unable to get ordinances.":
+                    self.log.warning(
+                        "Unable to get ordinances. "
+                        "Try with an LDS account or without option -c."
+                    )
+                elif r.status_code == 403:
+                    self.log.warning("Code 403 from %s %s" % (url, message))
+                else:
+                    self._give_up(url, ("HTTP %s %s" % (r.status_code, message)).strip())
+                return None
             try:
                 return r.json()
             except Exception as e:
-                self.write_log("WARNING: corrupted file from %s, error: %s" % (url, e))
+                self.log.error("Corrupted answer from %s: %s" % (url, e))
                 return None
 
     def download_file(self, url, path, attempts=3):
@@ -498,29 +811,52 @@ class Session(requests.Session):
         """
         self.counter += 1
         failures = 0
+        relogins = 0
+        generation = self._auth_generation
+        # a media download is its own kind, whatever the artefact URL looks like
+        kind = "media"
         while failures < attempts:
             self._wait_if_throttled()
             self.budget.acquire()
             cost = None
+            started = time.time()
             try:
-                self.write_log("Downloading file: " + url)
+                self.log.debug("Downloading file: " + url)
                 r = self.get(url, timeout=self.timeout, headers=self.headers, stream=True)
                 cost = self._processing_time(r)
             except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
-                self.write_log("Connection problem downloading " + url)
+                self.log.warning("Connection problem downloading " + url)
                 failures += 1
                 time.sleep(self.timeout)
                 continue
             finally:
                 self.budget.release(cost)
+                self.call_stats.record(
+                    kind, cost, (time.time() - started) * 1000
+                )
             if r.status_code == 429 or (
                 r.status_code == 503 and "Retry-After" in r.headers
             ):
                 self._throttle(r)
                 continue
             self._request_ok()
+            if r.status_code == 401:
+                # the token can expire in the middle of a long download
+                r.close()
+                if relogins >= MAX_RELOGIN_ATTEMPTS:
+                    self.log.error(
+                        "Cannot download %s: still unauthorized after %s re-logins"
+                        % (url, relogins)
+                    )
+                    return False
+                relogins += 1
+                self.log.info("Access token expired, logging in again")
+                if not self._relogin(generation):
+                    return False
+                generation = self._auth_generation
+                continue
             if r.status_code != 200:
-                self.write_log("WARNING: status %s for file %s" % (r.status_code, url))
+                self.log.warning("Status %s for file %s" % (r.status_code, url))
                 return False
             tmp = path + ".part"
             try:
@@ -529,7 +865,7 @@ class Session(requests.Session):
                         out.write(chunk)
                 os.replace(tmp, path)
             except (OSError, requests.exceptions.RequestException) as exc:
-                self.write_log("WARNING: could not save %s: %r" % (path, exc))
+                self.log.warning("Could not save %s: %r" % (path, exc))
                 try:
                     os.remove(tmp)
                 except OSError:
@@ -549,6 +885,9 @@ class Session(requests.Session):
             self.fid = data["users"][0]["personId"]
             self.lang = data["users"][0]["preferredLanguage"]
             self.display_name = data["users"][0]["displayName"]
+        elif not self.fid:
+            # nothing works without knowing who is logged in
+            raise LoginError("FamilySearch did not say who is logged in")
 
     def _(self, string):
         """translate a string into user's language
