@@ -186,6 +186,55 @@ comes with an explanation rather than just looking stuck. Media downloads are
 usually the expensive ones, and the table shows the average so you can judge
 whether `--media-dir` is worth the wait.
 
+Claude Desktop (MCP)
+--------------------
+
+`mcp_server.py` lets Claude look people up in the tree and draft edits. Set it
+up once:
+
+```
+pip install -r requirements-mcp.txt
+python mcp_server.py --login
+```
+
+then add it to Claude Desktop's config (Settings > Developer > Edit Config),
+with the full paths of this folder's `.venv\Scripts\python.exe` as `command`
+and of `mcp_server.py` in `args`.
+
+### Editing the tree
+
+Claude can only draft: a name, a fact, a source, or a memory (JPEG, PNG, PDF,
+MP3 or text, up to 15 MB), each of them new or a change to an existing one. A
+source can be tagged with the names and facts it supports. A new one can include
+a scan or photo, which is uploaded as a memory that the source then links to.
+FamilySearch refuses a second copy of a file, so a scan that several sources
+share is uploaded once, and the others link to that upload.
+Changing a source's text changes it for everyone it is attached to. The file of
+a memory and the text of a story cannot be changed. Drafts are files in
+`output/proposals/`.
+
+It can also draft changes to families: add a new parent, spouse or child, link
+two people who are already in the tree, add or change a marriage, say what kind
+of parent someone is (biological, adoptive, step, foster or guardian), replace
+or remove a wrong link, and delete a person. A new person is first searched for,
+and the review page lists possible duplicates. FamilySearch only allows deleting
+someone if nobody else contributed to them. Merging is not supported.
+
+To go through the drafts:
+
+```
+python review.py
+```
+
+This opens a page on this computer with every draft next to the current value.
+You can correct a draft, reject it, or submit it. An edit is sent once, only if
+the person has not changed since the draft, and is then read back to check it
+was saved. The page can undo it afterwards, unless the entry was changed again.
+
+FamilySearch requires approval for apps that write to its tree and restricts
+the use of its data with AI. This project has neither approval nor its own app
+key, so use this sparingly and at your own risk.
+
 Rate limiting
 -------------
 
@@ -243,6 +292,8 @@ Layout
 getmyancestors.py     command line downloader
 fstogedcom.py         GUI (fstogedcom.png is its icon)
 mergemyancestors.py   merge GEDCOM files
+mcp_server.py         MCP server: look people up and draft edits
+review.py             review page: submit or reject the drafts
 classes/              shared code: session, tree, gedcom, gui, credentials, logs
 output/               GEDCOM files, logs and downloaded media (ignored by git)
 .env                  FS_USERNAME (ignored by git)
